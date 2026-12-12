@@ -2200,6 +2200,18 @@ struct Replacement {
     row: bool,
 }
 
+/// Recency-bounded reclamation window active only during
+/// `CompositeStore::drain_on_shutdown`.
+///
+/// Only committed records strictly older than `cutoff_accessed` and absent from
+/// `protected` (drain-generation writes) may be row-thinned or evicted to make
+/// room for a warmer incoming DRAM record.
+#[derive(Default)]
+pub(crate) struct DrainEviction {
+    pub(crate) cutoff_accessed: u64,
+    pub(crate) protected: HashSet<PrefixKey>,
+}
+
 pub struct DiskStore {
     index: Index<DiskRecord>,
     identity: [u8; 32],
@@ -2230,6 +2242,7 @@ pub struct DiskStore {
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
     pub(crate) preserve_committed: bool,
+    pub(crate) drain_eviction: Option<DrainEviction>,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
     /// Records held in place until their move ends, with the bytes freed when
@@ -2417,6 +2430,7 @@ impl DiskStore {
             announce: None,
             spill: false,
             preserve_committed: false,
+            drain_eviction: None,
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
@@ -2701,6 +2715,7 @@ impl DiskStore {
                 || root.pinned()
                 || root.children() == 0
                 || protected_chain.contains(&root.key)
+                || !self.drain_node_reclaimable(root)
             {
                 continue;
             }
@@ -3217,6 +3232,99 @@ impl DiskStore {
         Ok(())
     }
 
+    pub(crate) fn preserves_all_committed(&self) -> bool {
+        self.preserve_committed
+            && self
+                .drain_eviction
+                .as_ref()
+                .is_none_or(|drain| drain.cutoff_accessed == 0)
+    }
+
+    fn drain_node_reclaimable(&self, node: &Node<DiskRecord>) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return !self.preserve_committed;
+        };
+        node.accessed() < drain.cutoff_accessed && !drain.protected.contains(&node.key)
+    }
+
+    /// Report whether free retention bytes plus committed records strictly colder than
+    /// the active drain cutoff (and not written during this drain) can cover `bytes`
+    /// without mutating warmer or drain-protected records.
+    fn drain_can_reclaim(&self, bytes: u64) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return false;
+        };
+        if drain.cutoff_accessed == 0 {
+            return false;
+        }
+        let effective_limit = self
+            .budget
+            .as_ref()
+            .map_or(self.limit, |budget| budget.checkpoint_limit())
+            .min(self.limit);
+        if bytes > effective_limit {
+            return false;
+        }
+        let needed = self
+            .used
+            .saturating_add(bytes)
+            .saturating_sub(effective_limit);
+        if needed == 0 {
+            return true;
+        }
+        let mut eligible: Vec<&Node<DiskRecord>> = self
+            .index
+            .ordered()
+            .take_while(|node| node.accessed() < drain.cutoff_accessed)
+            .filter(|node| node.ready && !node.pinned() && !drain.protected.contains(&node.key))
+            .collect();
+        if eligible.is_empty() {
+            return false;
+        }
+        // Visit deeper descendants before their parents so subtree evictability
+        // propagates bottom-up in one pass.
+        eligible.sort_unstable_by(|a, b| b.key.consumed_tokens.cmp(&a.key.consumed_tokens));
+        let mut whole_evictable: HashSet<PrefixKey> = HashSet::with_capacity(eligible.len());
+        let mut reclaimed = 0u64;
+        for node in &eligible {
+            if node
+                .child_keys()
+                .iter()
+                .all(|child| whole_evictable.contains(child))
+            {
+                whole_evictable.insert(node.key);
+                reclaimed = reclaimed.saturating_add(node.location.bytes);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        // Surviving cold ancestors with a redundant row can still be row-thinned if
+        // a surviving ready descendant retains a row below them.
+        for node in &eligible {
+            if whole_evictable.contains(&node.key) {
+                continue;
+            }
+            let can_thin = node.row
+                && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                && node.parent.is_some()
+                && self.index.has_row_below(&node.key, |desc| {
+                    desc.ready && desc.row && !whole_evictable.contains(&desc.key)
+                });
+            if can_thin {
+                let freed = node
+                    .location
+                    .bytes
+                    .saturating_sub(node.location.header.row_segment);
+                reclaimed = reclaimed.saturating_add(freed);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn thin_rows(&mut self) {
         if !self.preserve_committed {
             self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
@@ -3251,7 +3359,7 @@ impl DiskStore {
                 self.thinning.insert(key);
                 continue;
             }
-            if !node.ready || node.pinned() {
+            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
                 self.thinning.insert(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
@@ -3275,14 +3383,17 @@ impl DiskStore {
         if bytes > self.limit {
             return Ok(false);
         }
-        if !self.preserve_committed && self.free_retention_bytes() < bytes {
+        if self.free_retention_bytes() < bytes {
+            if self.preserve_committed && !self.drain_can_reclaim(bytes) {
+                return Ok(false);
+            }
             self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
-            if self.preserve_committed {
+            if self.preserves_all_committed() {
                 return Ok(false);
             }
-            if self.spill && self.retire_for(bytes) {
+            if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
             // At the truncate cap, whole-record eviction can precede further row reclaim.
@@ -3290,22 +3401,28 @@ impl DiskStore {
             let announce = self.announce.as_ref();
             let layout = &self.layout;
             let policy = self.pool_spill_policy;
+            let drain = self.drain_eviction.as_ref();
             match self.index.evict(
                 true,
                 |node| {
-                    node.children() == 0
+                    drain.is_none_or(|d| {
+                        node.accessed() < d.cutoff_accessed && !d.protected.contains(&node.key)
+                    }) && (node.children() == 0
                         || (node.parent.is_some()
-                            && node.location.header.capture_role() == crate::CaptureRole::Endpoint)
+                            && node.location.header.capture_role()
+                                == crate::CaptureRole::Endpoint))
                 },
                 |node| {
-                    spill
+                    drain.is_some_and(|d| {
+                        node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
+                    }) || (spill
                         && announce.is_some_and(|a| a.view.contains(&node.key))
                         && policy.is_none_or(|p| {
                             p.standalone_profitable(
                                 disk_pool_chain_bytes_for_node(layout, node),
                                 node.prefill_saved_ns,
                             )
-                        })
+                        }))
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
@@ -3358,7 +3475,7 @@ impl DiskStore {
                     .min(self.limit))
     }
 
-    fn pending_bytes(&self) -> u64 {
+    pub(crate) fn pending_bytes(&self) -> u64 {
         self.maintenance
             .values()
             .map(|reclaim| match reclaim.kind {
@@ -3889,7 +4006,7 @@ impl DiskStore {
         Ok(plan)
     }
 
-    /// A hit for `chain` priced at this store's measured inbound rate.
+    /// A hit for `chain` priced at this store's measured active inbound rate.
     pub fn hit(&self, chain: Match) -> HostHit {
         let bytes = self.layout.record_bytes(chain.pages as u64);
         HostHit {
@@ -3900,7 +4017,7 @@ impl DiskStore {
             bytes,
             tier: Tier::Nvme,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         }
     }
@@ -4260,6 +4377,7 @@ impl HostStore for DiskStore {
                 + self.budget.as_ref().map_or(0, |budget| budget.progress()),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -10744,7 +10862,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_disk_spill_uses_active_inbound_rate_while_hit_keeps_wall_rate() {
+    fn standalone_disk_admission_and_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
         let full = history(500);
         let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
         let (mut store, log) = store_with(
@@ -10780,13 +10898,22 @@ mod tests {
             &mut store,
         );
 
-        // Online restore admission (`DiskStore::hit` and `StoreStats::inbound_rate`) retains wall clock.
+        // `StoreStats::inbound_rate` preserves contended wall-clock throughput for observability,
+        // while `DiskStore::hit` uses `active_inbound_rate` to match uncontended prefill pricing.
+        let stats = store.stats();
+        let wall_seconds = bytes as f64 / stats.inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(wall_seconds, 0.100),
+            "StoreStats::inbound_rate lost wall-clock wait: wall_seconds={wall_seconds}s (inbound_rate={})",
+            stats.inbound_rate
+        );
         let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
         assert!(
-            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
-            "DiskStore::hit lost wall-clock wait: estimated={}s (inbound_rate={})",
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit must price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_hit.estimated_seconds,
-            store.stats().inbound_rate
+            stats.active_inbound_rate,
+            stats.inbound_rate
         );
 
         // Standalone write-side NVMe spill profitability uses active_inbound_rate.
@@ -10808,7 +10935,8 @@ mod tests {
             store.stats().inbound_rate
         );
 
-        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects
+        // both online restores and spills.
         for seq in 0..3u32 {
             let h = store.lookup(&full, 0, u64::MAX).unwrap();
             let b = h.bytes;
@@ -10835,6 +10963,13 @@ mod tests {
                 &mut store,
             );
         }
+        let slow_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.100),
+            "genuine slow NVMe must reject online restores: estimated={}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.active_inbound_rate.get()
+        );
         assert!(
             !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
             "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",
