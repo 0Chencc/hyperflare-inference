@@ -290,16 +290,17 @@ pub trait GrammarEvaluator: Send + 'static {
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
 
-/// Decoded per-lane mailbox record produced by a captured graph.
+/// Decoded per-lane mailbox record used by unit tests.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedLane {
-    pub slot: usize,
-    pub generation: u64,
-    pub row_offset: usize,
-    pub row_count: usize,
-    pub last_commit_seq: u64,
-    pub last_emitted: Vec<u32>,
-    pub proposed: Vec<u32>,
+struct DecodedLane {
+    slot: usize,
+    generation: u64,
+    row_offset: usize,
+    row_count: usize,
+    last_commit_seq: u64,
+    last_emitted: Vec<u32>,
+    proposed: Vec<u32>,
 }
 
 /// Validated zero-allocation mailbox header geometry.
@@ -401,75 +402,39 @@ pub(crate) fn decode_mailbox_lane_at(
     })
 }
 
-/// Decode active lane descriptors and token slices from an `i64` mailbox snapshot.
-pub fn decode_mailbox_lanes(
+/// Decode active lane descriptors and token slices from an `i64` mailbox snapshot via
+/// `decode_mailbox_into_scratch` for unit-test assertions.
+#[cfg(test)]
+fn decode_mailbox_lanes(
     words: &[i64],
     request_capacity: usize,
     max_packed_rows: usize,
     commit_token_capacity: usize,
 ) -> Result<(usize, Vec<DecodedLane>)> {
-    let required = mailbox_words(request_capacity, commit_token_capacity).ok_or_else(|| {
-        Error::execution(ExecutionError::Completion, "invalid grammar mailbox geometry")
-    })?;
-    if words.len() < required {
-        return Err(Error::execution(
-            ExecutionError::Completion,
-            "grammar proposal mailbox slice is shorter than its contract",
-        ));
-    }
-    let header = decode_mailbox_header(
+    let mut scratch = WorkerScratch::default();
+    let packed_rows = decode_mailbox_into_scratch(
         words,
         request_capacity,
         max_packed_rows,
         commit_token_capacity,
-    )
-    .ok_or_else(|| {
-        Error::execution(ExecutionError::Completion, "invalid grammar mailbox header")
-    })?;
-    let mut lanes = Vec::with_capacity(header.lane_count);
-    for lane in 0..header.lane_count {
-        let Some(span) = decode_mailbox_lane_at(
-            words,
-            lane,
-            header,
-            request_capacity,
-            commit_token_capacity,
-        ) else {
-            return Err(Error::execution(
-                ExecutionError::Completion,
-                "malformed or out-of-bounds grammar mailbox lane record",
-            ));
-        };
-        let mut last_emitted = Vec::with_capacity(span.emitted_count);
-        for &raw in &words[span.emitted_start..span.emitted_start + span.emitted_count] {
-            let tok = u32::try_from(raw).map_err(|_| {
-                Error::execution(
-                    ExecutionError::Completion,
-                    "malformed emitted token in grammar mailbox lane record",
-                )
-            })?;
-            last_emitted.push(tok);
-        }
-        let mut proposed = Vec::with_capacity(span.draft_count);
-        for &raw in &words[span.proposed_start..span.proposed_start + span.draft_count] {
-            if let Ok(tok) = u32::try_from(raw) {
-                proposed.push(tok);
-            } else {
-                // Invalid draft sentinel stops further speculation cleanly.
-                break;
-            }
-        }
-        lanes.push(DecodedLane {
-            slot: span.slot,
-            generation: span.generation,
-            row_offset: span.row_offset,
-            row_count: span.row_count,
-            last_commit_seq: span.last_commit_seq,
-            last_emitted,
-            proposed,
-        });
-    }
-    Ok((header.packed_rows, lanes))
+        &mut scratch,
+    )?;
+    let lanes = scratch
+        .lanes
+        .iter()
+        .map(|lane| DecodedLane {
+            slot: lane.slot,
+            generation: lane.generation,
+            row_offset: lane.row_offset,
+            row_count: lane.row_count,
+            last_commit_seq: lane.last_commit_seq,
+            last_emitted: scratch.emitted[lane.emitted_start..lane.emitted_start + lane.emitted_len]
+                .to_vec(),
+            proposed: scratch.proposed[lane.proposed_start..lane.proposed_start + lane.proposed_len]
+                .to_vec(),
+        })
+        .collect();
+    Ok((packed_rows, lanes))
 }
 
 struct SlotEntry {
@@ -1606,47 +1571,50 @@ fn publish_staging_ready(staging: &Staging, generation: u32) {
     unsafe { &*flag_ptr }.store(generation, Ordering::Release);
 }
 
-fn process_frame_job(
-    job: &FrameJob,
-    slots: &mut [Option<SlotEntry>; REQUEST_LANES],
-    scratch: &mut WorkerScratch,
-    staging: &Staging,
+fn write_fail_closed_staging(staging: &Staging, descriptor: &Descriptor, dma_rows: usize) {
+    let index_slice = unsafe {
+        std::slice::from_raw_parts_mut(
+            staging.row_mask_index.address() as *mut i32,
+            descriptor.max_packed_rows,
+        )
+    };
+    if dma_rows > 0 {
+        let compact_masks = unsafe {
+            std::slice::from_raw_parts_mut(
+                staging.masks.address() as *mut i32,
+                descriptor.max_packed_rows * descriptor.mask_words,
+            )
+        };
+        if compact_masks.len() >= descriptor.mask_words {
+            compact_masks[..descriptor.mask_words].fill(0);
+            index_slice.fill(0);
+        } else {
+            index_slice.fill(-1);
+        }
+    } else {
+        index_slice.fill(-1);
+    }
+}
+
+/// Spin-wait for the GPU mailbox publication flag to reach `target`, checking `cancelled`
+/// before every flag load so a pre-cancelled worker never dereferences `flag_ptr`.
+///
+/// Returns `true` when `target` is observed and `false` if cancelled first.
+///
+/// # Safety
+/// Whenever `cancelled` is `false`, `flag_ptr` must be valid for aligned atomic `i64` reads.
+unsafe fn wait_for_mailbox_flag(
+    flag_ptr: *const AtomicI64,
+    target: i64,
     cancelled: &AtomicBool,
-    descriptor: &Descriptor,
-    request_capacity: usize,
-) {
-    let flag_addr = job.mailbox_host + (job.mailbox_words - 1) * size_of::<i64>();
-    let flag = unsafe { &*(flag_addr as *const AtomicI64) };
-    let target = job.sequence as i64;
+) -> bool {
     let mut spins = 0u32;
-    while flag.load(Ordering::Acquire) != target {
+    loop {
         if cancelled.load(Ordering::Acquire) {
-            // Always release staging on cancellation so `transfer.stream` drains cleanly,
-            // failing closed to zeroed row 0 whenever DMA rows are staged.
-            let index_slice = unsafe {
-                std::slice::from_raw_parts_mut(
-                    staging.row_mask_index.address() as *mut i32,
-                    descriptor.max_packed_rows,
-                )
-            };
-            if job.dma_rows > 0 {
-                let compact_masks = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        staging.masks.address() as *mut i32,
-                        descriptor.max_packed_rows * descriptor.mask_words,
-                    )
-                };
-                if compact_masks.len() >= descriptor.mask_words {
-                    compact_masks[..descriptor.mask_words].fill(0);
-                    index_slice.fill(0);
-                } else {
-                    index_slice.fill(-1);
-                }
-            } else {
-                index_slice.fill(-1);
-            }
-            publish_staging_ready(staging, job.generation);
-            return;
+            return false;
+        }
+        if unsafe { (*flag_ptr).load(Ordering::Acquire) } == target {
+            return true;
         }
         spins = spins.saturating_add(1);
         if spins < 1024 {
@@ -1656,6 +1624,27 @@ fn process_frame_job(
         } else {
             thread::sleep(Duration::from_micros(10));
         }
+    }
+}
+
+fn process_frame_job(
+    job: &FrameJob,
+    slots: &mut [Option<SlotEntry>; REQUEST_LANES],
+    scratch: &mut WorkerScratch,
+    staging: &Staging,
+    cancelled: &AtomicBool,
+    descriptor: &Descriptor,
+    request_capacity: usize,
+) {
+    let flag_ptr = (job.mailbox_host + (job.mailbox_words - 1) * size_of::<i64>()) as *const AtomicI64;
+    let target = job.sequence as i64;
+    // SAFETY: `job.mailbox_host` remains mapped while `flare-grammar` is live and uncancelled.
+    if !unsafe { wait_for_mailbox_flag(flag_ptr, target, cancelled) } {
+        // Always release staging on cancellation so `transfer.stream` drains cleanly,
+        // failing closed to zeroed row 0 whenever DMA rows are staged.
+        write_fail_closed_staging(staging, descriptor, job.dma_rows);
+        publish_staging_ready(staging, job.generation);
+        return;
     }
 
     // SAFETY: The GPU published `flag == target` with `scope="sys"` release semantics after
@@ -1836,38 +1825,73 @@ impl Transfers {
         let index_bytes = desc.row_mask_index_bytes().unwrap();
 
         if dma_rows == 0 {
-            self.stream.wait(inputs_ready)?;
-            if !self.device_index_unconstrained {
-                unsafe {
-                    match compute {
-                        Some(kernel) => kernel.copy(
-                            &self.stream,
-                            self.device_row_mask_index,
-                            self.mapped_unconstrained,
-                            index_bytes,
-                        )?,
-                        None => self.stream.upload(
-                            self.device_row_mask_index,
-                            self.binding
-                                .controller
-                                .unconstrained_index
-                                .as_ref()
-                                .expect("validated unconstrained index buffer"),
-                            0,
-                            index_bytes,
-                        )?,
+            let result = (|| -> Result<()> {
+                self.stream.wait(inputs_ready)?;
+                if !self.device_index_unconstrained {
+                    unsafe {
+                        match compute {
+                            Some(kernel) => kernel.copy(
+                                &self.stream,
+                                self.device_row_mask_index,
+                                self.mapped_unconstrained,
+                                index_bytes,
+                            )?,
+                            None => self.stream.upload(
+                                self.device_row_mask_index,
+                                self.binding
+                                    .controller
+                                    .unconstrained_index
+                                    .as_ref()
+                                    .expect("validated unconstrained index buffer"),
+                                0,
+                                index_bytes,
+                            )?,
+                        }
                     }
+                    self.device_index_unconstrained = true;
                 }
-                self.device_index_unconstrained = true;
-            }
-            unsafe {
-                self.stream.record_borrowed(self.binding.event)?;
+                unsafe {
+                    self.stream.record_borrowed(self.binding.event)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let _ = self.binding.controller.finish_frame(sequence);
+                return Err(error);
             }
             return Ok(());
         }
 
         self.device_index_unconstrained = false;
         let mask_bytes = dma_rows * desc.mask_row_bytes().unwrap();
+        let staging = &self
+            .binding
+            .controller
+            .staging
+            .as_ref()
+            .expect("validated staging frames")[frame];
+
+        // Queue `inputs_ready` and the staging-ready wait before sending `ProcessFrame` so a
+        // stream-setup failure never leaves `flare-grammar` spinning without a matching drain.
+        let wait_result = (|| -> Result<()> {
+            self.stream.wait(inputs_ready)?;
+            unsafe {
+                match compute {
+                    Some(kernel) => {
+                        kernel.wait_for_rows(&self.stream, self.flags[frame], generation)?;
+                    }
+                    None => {
+                        self.stream.wait_value(self.flags[frame], generation)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = wait_result {
+            let _ = self.binding.controller.finish_frame(sequence);
+            return Err(error);
+        }
+
         let job = FrameJob {
             sequence,
             frame,
@@ -1877,46 +1901,52 @@ impl Transfers {
             dma_rows,
         };
         if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
+            // The worker channel is already disconnected; satisfy the queued stream wait with
+            // a fail-closed mask so `self.stream.synchronize()` cannot hang on teardown.
+            write_fail_closed_staging(staging, desc, dma_rows);
+            publish_staging_ready(staging, generation);
             let _ = self.binding.controller.finish_frame(sequence);
             return Err(error);
         }
-        let staging = &self
-            .binding
-            .controller
-            .staging
-            .as_ref()
-            .expect("validated staging frames")[frame];
-        self.stream.wait(inputs_ready)?;
-        unsafe {
+
+        let transfer_result = unsafe {
             match compute {
-                Some(kernel) => {
-                    kernel.wait_for_rows(&self.stream, self.flags[frame], generation)?;
-                    kernel.copy(
+                Some(kernel) => kernel
+                    .copy(
                         &self.stream,
                         self.device_row_mask_index,
                         self.mapped_index[frame],
                         index_bytes,
-                    )?;
-                    kernel.copy(
-                        &self.stream,
-                        self.device_masks,
-                        self.mapped_masks[frame],
-                        mask_bytes,
-                    )?;
-                }
-                None => {
-                    self.stream.wait_value(self.flags[frame], generation)?;
-                    self.stream.upload(
+                    )
+                    .and_then(|()| {
+                        kernel.copy(
+                            &self.stream,
+                            self.device_masks,
+                            self.mapped_masks[frame],
+                            mask_bytes,
+                        )
+                    }),
+                None => self
+                    .stream
+                    .upload(
                         self.device_row_mask_index,
                         &staging.row_mask_index,
                         0,
                         index_bytes,
-                    )?;
-                    self.stream
-                        .upload(self.device_masks, &staging.masks, 0, mask_bytes)?;
-                }
+                    )
+                    .and_then(|()| {
+                        self.stream
+                            .upload(self.device_masks, &staging.masks, 0, mask_bytes)
+                    }),
             }
-            self.stream.record_borrowed(self.binding.event)?;
+            .and_then(|()| self.stream.record_borrowed(self.binding.event))
+        };
+        if let Err(error) = transfer_result {
+            // Wake `flare-grammar` so it writes the fail-closed mask and releases the queued
+            // stream wait before returning the submission error.
+            self.binding.controller.cancel();
+            let _ = self.binding.controller.finish_frame(sequence);
+            return Err(error);
         }
         Ok(())
     }
@@ -3003,6 +3033,35 @@ mod lifecycle_tests {
         h2.finish_frame(q2);
         h2.unregister(0);
         h2.emit();
+    }
+
+    #[test]
+    fn wait_for_mailbox_flag_checks_cancelled_before_dereferencing_flag() {
+        let cancelled = AtomicBool::new(true);
+        let dangling = std::ptr::NonNull::<AtomicI64>::dangling().as_ptr();
+        // SAFETY: `cancelled` is already `true`, so `wait_for_mailbox_flag` must return `false`
+        // without dereferencing `dangling`.
+        assert!(!unsafe { wait_for_mailbox_flag(dangling, 7, &cancelled) });
+
+        let flag = Arc::new(AtomicI64::new(0));
+        let flag_writer = Arc::clone(&flag);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2));
+            flag_writer.store(42, Ordering::Release);
+        });
+        assert!(unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 42, &cancelled) });
+        writer.join().unwrap();
+
+        let flag = Arc::new(AtomicI64::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let canceller = Arc::clone(&cancelled);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2));
+            canceller.store(true, Ordering::Release);
+        });
+        assert!(!unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 99, &cancelled) });
+        killer.join().unwrap();
     }
 }
 

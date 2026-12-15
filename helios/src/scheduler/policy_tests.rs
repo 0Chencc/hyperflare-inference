@@ -14828,4 +14828,25 @@ fn mixed_resize_prefill_and_discovery_respect_async_grammar_coverage() {
         "unmeasured Mixed(2, 1, 2048) must be discovered when Mixed(2, 1, 1024) lacks grammar_delivery"
     );
     assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
+
+    // Case 4: unmeasured Mixed(2, 1, 2048) decode-only discovery must not be suppressed when an
+    // unconstrained decoder is co-active with an async-grammar decoder and Mixed(2, 1, 1024)
+    // lacks grammar_delivery.
+    let mut s = build(false);
+    let unconstrained_decoder = add(&mut s, 1, 256, 64);
+    let constrained_decoder = add(&mut s, 2, 256, 64);
+    ready(&mut s, &[unconstrained_decoder, constrained_decoder]);
+    {
+        let req = s.request_mut(constrained_decoder).unwrap();
+        req.grammar_constrained = true;
+        req.async_grammar = true;
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        plan.kind,
+        GraphKind::Mixed,
+        "unmeasured Mixed(2, 1, 2048) decode-only must not be skipped while a co-active async-grammar decoder requires it"
+    );
+    assert_eq!(plan.lanes.len(), 2);
+    assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
 }

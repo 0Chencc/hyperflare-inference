@@ -3912,11 +3912,12 @@ impl RequestScheduler {
                 (mask, expected)
             };
             let skip_unmeasured_decode = decode_ns == 0
+                && decoder_count > 0
                 && self.mixed_catalog.iter().any(|&(b, w, smaller)| {
                     b == batch
                         && w == width
                         && smaller < prefill
-                        && decoder_slots[..decoder_count].iter().any(|&slot| {
+                        && decoder_slots[..decoder_count].iter().all(|&slot| {
                             self.mixed_allows_request(
                                 self.slots[slot].request.as_ref().unwrap(),
                                 b,

@@ -3293,6 +3293,7 @@ fn stop_rank_workers(
 
 fn drain_rank_execution(
     has_undrained_wake_work: bool,
+    cancel_grammar_delivery: impl FnOnce(),
     stop_persistent_worker: impl FnOnce() -> Result<()>,
     stop_async_transfers: impl FnOnce() -> Result<()>,
     sync_context: impl FnOnce() -> bool,
@@ -3300,6 +3301,7 @@ fn drain_rank_execution(
     if has_undrained_wake_work {
         return false;
     }
+    cancel_grammar_delivery();
     if !stop_rank_workers(stop_persistent_worker, stop_async_transfers) {
         return false;
     }
@@ -3315,9 +3317,18 @@ impl NativeResources {
         })
     }
 
-    /// Phase 1 of teardown: stop any persistent worker and all async transfer channels without
-    /// short-circuiting, then synchronize this rank's CUDA context while all peer-accessible
-    /// device memory, `MappedHost` mailboxes, and host workers remain live.
+    /// Cancel and join the rank's `flare-grammar` worker and free its pinned staging buffers
+    /// while `MappedHost` mailboxes and the CUDA context remain live.
+    pub(super) fn release_grammar_delivery(&mut self) {
+        if let Some(gd) = self.grammar_delivery.take() {
+            gd.controller.cancel();
+            drop(gd);
+        }
+    }
+
+    /// Phase 1 of teardown: cancel grammar delivery, stop any persistent worker and all async
+    /// transfer channels without short-circuiting, then synchronize this rank's CUDA context while
+    /// all peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
     ///
     /// Returns `false` when an undrained wake-tuning stream is active or when any worker, channel,
     /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
@@ -3329,6 +3340,11 @@ impl NativeResources {
         let has_undrained_wake_work = self.has_undrained_wake_work();
         let drained = drain_rank_execution(
             has_undrained_wake_work,
+            || {
+                if let Some(gd) = &self.grammar_delivery {
+                    gd.controller.cancel();
+                }
+            },
             || self.stop_persistent_worker(),
             || self.stop_async_transfers(),
             || unsafe {
@@ -3344,6 +3360,9 @@ impl NativeResources {
         );
         if !drained {
             std::mem::forget(self.driver.clone());
+            // Retain grammar delivery on any failed drain so dropping a bare `NativeResources`
+            // never frees mapped pinned staging while the CUDA context remains undrained.
+            std::mem::forget(self.grammar_delivery.take());
             if has_undrained_wake_work {
                 // Retain background workers and VMM state so dropping a bare `NativeResources`
                 // never stops a channel still serving an undrained wake tuning kernel.
@@ -3358,7 +3377,7 @@ impl NativeResources {
     }
 
     /// Phase 2 of teardown: destroy all graphs, modules, events, streams, and device/host
-    /// mappings after every rank has drained and host offload/Engram threads have joined,
+    /// mappings after every rank has drained and host offload/Engram/grammar threads have joined,
     /// while peer contexts and shared VA reservations remain alive.
     pub(super) fn destroy_execution_resources(&mut self) -> bool {
         if self.context.is_null() {
@@ -3372,9 +3391,13 @@ impl NativeResources {
                     let _ = (self.driver.context_set)(previous);
                 }
                 std::mem::forget(self.driver.clone());
+                std::mem::forget(self.grammar_delivery.take());
                 self.context = null_mut();
                 return false;
             }
+            // Join `flare-grammar` before destroying events or unmapping `MappedHost` mailboxes
+            // when a caller invokes Phase 2 without running `release_grammar_delivery` first.
+            self.release_grammar_delivery();
             // Poison and detach VMM sleep state before destroying graph executables so direct
             // `ModelSleepController` holders cannot launch a destroyed `CUgraphExec`.
             let teardown_vmm_mappings = self.vmm_sleep.take().map(|vmm| {
@@ -3447,7 +3470,6 @@ impl NativeResources {
             }
             self.async_transfers.clear();
             self.persistent_worker = None;
-            self.grammar_delivery = None;
             if had_previous && previous != self.context {
                 (self.driver.context_set)(previous);
             }
@@ -3527,14 +3549,12 @@ impl NativeResources {
 
 impl Drop for NativeResources {
     fn drop(&mut self) {
-        if let Some(gd) = &self.grammar_delivery {
-            gd.controller.cancel();
-        }
         // SAFETY: This owner is the sole resource destroyer. On a failed drain,
         // retain the driver and all GPU resources until process termination.
         if self.drain_execution_context() {
-            // Join flare-grammar and free pinned staging while the CUDA context is still live.
-            drop(self.grammar_delivery.take());
+            // Join flare-grammar and free pinned staging while MappedHost mailboxes and the
+            // CUDA context remain live.
+            self.release_grammar_delivery();
             if self.destroy_execution_resources() {
                 self.release_reservations_and_context();
             }
@@ -7684,11 +7704,15 @@ mod peer_usage_tests {
 
     #[test]
     fn drain_rank_execution_skips_worker_stop_and_context_sync_when_wake_work_is_undrained() {
+        let mut grammar_cancelled = false;
         let mut persistent_stopped = false;
         let mut transfers_stopped = false;
         let mut context_synced = false;
         let drained = drain_rank_execution(
             true,
+            || {
+                grammar_cancelled = true;
+            },
             || {
                 persistent_stopped = true;
                 Ok(())
@@ -7704,25 +7728,41 @@ mod peer_usage_tests {
         );
         assert!(!drained);
         assert!(
-            !persistent_stopped && !transfers_stopped && !context_synced,
+            !grammar_cancelled && !persistent_stopped && !transfers_stopped && !context_synced,
             "undrained wake work must retain workers and skip unbounded context sync"
         );
 
-        let mut synced = false;
+        let order = std::cell::RefCell::new(Vec::new());
         assert!(drain_rank_execution(
             false,
-            || Ok(()),
-            || Ok(()),
+            || order.borrow_mut().push("cancel-grammar"),
             || {
-                synced = true;
+                order.borrow_mut().push("stop-persistent");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("stop-transfers");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("sync-context");
                 true
             }
         ));
-        assert!(synced);
+        assert_eq!(
+            order.into_inner(),
+            vec![
+                "cancel-grammar",
+                "stop-persistent",
+                "stop-transfers",
+                "sync-context"
+            ]
+        );
 
         let mut synced_after_worker_err = false;
         assert!(!drain_rank_execution(
             false,
+            || {},
             || Err(invalid("worker failed")),
             || Ok(()),
             || {
@@ -7734,6 +7774,7 @@ mod peer_usage_tests {
 
         assert!(!drain_rank_execution(
             false,
+            || {},
             || Ok(()),
             || Ok(()),
             || false
