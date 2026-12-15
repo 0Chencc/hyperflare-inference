@@ -5142,7 +5142,7 @@ fn http_state_for_manifest(
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -5158,6 +5158,7 @@ fn http_state_for_manifest(
         ids: Default::default(),
         api_key,
         videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -11274,6 +11275,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         positions: (0..n).map(|p| [p as i64; 3]).collect(),
         vision_token_indices: vec![-1; n],
         spans: vec![],
+            ..PromptData::default()
     };
 
     // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
@@ -11470,6 +11472,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
+            ..PromptData::default()
         };
         let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
         match kind {
@@ -15056,7 +15059,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15072,6 +15075,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ids: Default::default(),
         api_key: Some("secret-admin-key".into()),
         videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -15398,7 +15402,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15414,6 +15418,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16201,7 +16206,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model: model.clone(),
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16215,6 +16220,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16516,7 +16522,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model: model.clone(),
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16530,6 +16536,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16697,7 +16704,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16711,6 +16718,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16999,7 +17007,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -17013,6 +17021,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -17608,7 +17617,7 @@ impl ControlledWakeHarness {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: model.clone(),
-                grammar: Arc::new(grammar),
+                grammar: Some(Arc::new(grammar)),
             },
             capabilities,
             frontend: Arc::new(fixture.frontend),
@@ -17622,6 +17631,7 @@ impl ControlledWakeHarness {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
