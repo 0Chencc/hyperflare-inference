@@ -116,7 +116,85 @@ pub struct Descriptor {
     pub mask_words: usize,
     pub commit_token_capacity: usize,
     pub readiness_interval: Option<usize>,
-    pub vocab_word_offset: usize,
+}
+
+/// Inline buffer for committed tokens per lane per step, avoiding per-step heap
+/// allocations across typical decode and speculative bursts.
+const INLINE_COMMITTED_TOKENS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommittedTokens {
+    Inline {
+        buf: [u32; INLINE_COMMITTED_TOKENS],
+        len: u8,
+    },
+    Spill(Vec<u32>),
+}
+
+impl Default for CommittedTokens {
+    fn default() -> Self {
+        Self::Inline {
+            buf: [0; INLINE_COMMITTED_TOKENS],
+            len: 0,
+        }
+    }
+}
+
+impl CommittedTokens {
+    pub fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Spill(vec) => vec.clear(),
+        }
+    }
+
+    pub fn push(&mut self, token: u32) {
+        match self {
+            Self::Inline { buf, len } => {
+                let idx = usize::from(*len);
+                if idx < INLINE_COMMITTED_TOKENS {
+                    buf[idx] = token;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_COMMITTED_TOKENS * 2);
+                    vec.extend_from_slice(&buf[..]);
+                    vec.push(token);
+                    *self = Self::Spill(vec);
+                }
+            }
+            Self::Spill(vec) => vec.push(token),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Spill(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for CommittedTokens {
+    type Target = [u32];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u32>> for CommittedTokens {
+    fn from(tokens: Vec<u32>) -> Self {
+        if tokens.len() <= INLINE_COMMITTED_TOKENS {
+            let mut buf = [0; INLINE_COMMITTED_TOKENS];
+            buf[..tokens.len()].copy_from_slice(&tokens);
+            Self::Inline {
+                buf,
+                len: tokens.len() as u8,
+            }
+        } else {
+            Self::Spill(tokens)
+        }
+    }
 }
 
 impl Descriptor {
@@ -180,12 +258,6 @@ impl Descriptor {
             return Err(Error::execution(
                 ExecutionError::Manifest,
                 "grammar delivery readiness_interval exceeds maximum readiness intervals",
-            ));
-        }
-        if self.vocab_word_offset != 0 {
-            return Err(Error::execution(
-                ExecutionError::Manifest,
-                "grammar delivery requires vocab_word_offset = 0 on single-rank cores",
             ));
         }
         Ok(())
@@ -308,10 +380,11 @@ pub(crate) fn decode_mailbox_lane_at(
     if row_count > commit_token_capacity || row_end > header.packed_rows {
         return None;
     }
-    let last_commit_seq = u64::try_from(words[base + 4]).unwrap_or(0);
-    let emitted_count = usize::try_from(words[base + 5])
-        .unwrap_or(0)
-        .min(commit_token_capacity);
+    let last_commit_seq = u64::try_from(words[base + 4]).ok()?;
+    let emitted_count = usize::try_from(words[base + 5]).ok()?;
+    if emitted_count > commit_token_capacity {
+        return None;
+    }
     let emitted_start = base + LANE_HEADER_WORDS;
     let proposed_start = emitted_start + commit_token_capacity;
     let draft_count = row_count.saturating_sub(1);
@@ -369,9 +442,13 @@ pub fn decode_mailbox_lanes(
         };
         let mut last_emitted = Vec::with_capacity(span.emitted_count);
         for &raw in &words[span.emitted_start..span.emitted_start + span.emitted_count] {
-            if let Ok(tok) = u32::try_from(raw) {
-                last_emitted.push(tok);
-            }
+            let tok = u32::try_from(raw).map_err(|_| {
+                Error::execution(
+                    ExecutionError::Completion,
+                    "malformed emitted token in grammar mailbox lane record",
+                )
+            })?;
+            last_emitted.push(tok);
         }
         let mut proposed = Vec::with_capacity(span.draft_count);
         for &raw in &words[span.proposed_start..span.proposed_start + span.draft_count] {
@@ -475,9 +552,13 @@ fn decode_mailbox_into_scratch(
         };
         let emitted_start = scratch.emitted.len();
         for &raw in &words[span.emitted_start..span.emitted_start + span.emitted_count] {
-            if let Ok(tok) = u32::try_from(raw) {
-                scratch.emitted.push(tok);
-            }
+            let tok = u32::try_from(raw).map_err(|_| {
+                Error::execution(
+                    ExecutionError::Completion,
+                    "malformed emitted token in grammar mailbox lane record",
+                )
+            })?;
+            scratch.emitted.push(tok);
         }
         let emitted_len = scratch.emitted.len() - emitted_start;
         let proposed_start = scratch.proposed.len();
@@ -514,7 +595,6 @@ fn process_one_lane(
     mask_slice: &mut [i32],
     indices: &mut [i32],
     effective_dma_rows: usize,
-    word_offset: usize,
     mask_words: usize,
 ) {
     let count = indices.len();
@@ -554,7 +634,7 @@ fn process_one_lane(
     match item.entry.evaluator.compute_speculative_masks(
         proposed,
         count,
-        word_offset,
+        0,
         mask_words,
         mask_slice,
     ) {
@@ -618,7 +698,6 @@ fn evaluate_scratch_lanes(
     row_mask_index: &mut [i32],
     compact_masks: &mut [i32],
     dma_rows: usize,
-    word_offset: usize,
     mask_words: usize,
 ) {
     row_mask_index.fill(-1);
@@ -718,7 +797,6 @@ fn evaluate_scratch_lanes(
             mask_slice,
             &mut scratch.indices[..lane.row_count],
             effective_dma_rows,
-            word_offset,
             mask_words,
         );
     } else {
@@ -755,7 +833,6 @@ fn evaluate_scratch_lanes(
                         mask_slice,
                         idx_slice,
                         effective_dma_rows,
-                        word_offset,
                         mask_words,
                     );
                 });
@@ -790,7 +867,6 @@ fn evaluate_frame_lanes(
     row_mask_index: &mut [i32],
     compact_masks: &mut [i32],
     dma_rows: usize,
-    word_offset: usize,
     mask_words: usize,
 ) {
     let mut scratch = WorkerScratch::default();
@@ -817,7 +893,6 @@ fn evaluate_frame_lanes(
         row_mask_index,
         compact_masks,
         dma_rows,
-        word_offset,
         mask_words,
     );
 }
@@ -1004,7 +1079,7 @@ enum Command {
         slot: usize,
         generation: u64,
         seq: u64,
-        tokens: Vec<u32>,
+        tokens: CommittedTokens,
     },
     Unregister {
         slot: usize,
@@ -1064,11 +1139,11 @@ impl Controller {
         let index_bytes = descriptor.row_mask_index_bytes().unwrap();
         let masks_bytes = descriptor.masks_bytes().unwrap();
         let make_staging = || -> Result<Staging> {
-            let mut row_mask_index = stream.host_buffer(index_bytes)?;
+            let mut row_mask_index = stream.mapped_host_buffer(index_bytes)?;
             for chunk in row_mask_index.bytes_mut().chunks_exact_mut(4) {
                 chunk.copy_from_slice(&(-1i32).to_ne_bytes());
             }
-            let mut masks = stream.host_buffer(masks_bytes)?;
+            let mut masks = stream.mapped_host_buffer(masks_bytes)?;
             masks.bytes_mut().fill(0xff);
             let mut ready = stream.mapped_host_buffer(size_of::<u32>())?;
             ready.bytes_mut().fill(0);
@@ -1079,7 +1154,7 @@ impl Controller {
             })
         };
         let staging = Arc::new([make_staging()?, make_staging()?]);
-        let mut unconstrained_index = stream.host_buffer(index_bytes)?;
+        let mut unconstrained_index = stream.mapped_host_buffer(index_bytes)?;
         for chunk in unconstrained_index.bytes_mut().chunks_exact_mut(4) {
             chunk.copy_from_slice(&(-1i32).to_ne_bytes());
         }
@@ -1293,7 +1368,7 @@ impl Controller {
         slot: usize,
         generation: u64,
         seq: u64,
-        tokens: Vec<u32>,
+        tokens: impl Into<CommittedTokens>,
     ) -> Result<()> {
         if slot >= self.request_capacity {
             return Ok(());
@@ -1302,7 +1377,7 @@ impl Controller {
             slot,
             generation,
             seq,
-            tokens,
+            tokens: tokens.into(),
         })
     }
 
@@ -1616,7 +1691,6 @@ fn process_frame_job(
                 row_mask_index,
                 compact_masks,
                 job.dma_rows,
-                descriptor.vocab_word_offset,
                 descriptor.mask_words,
             );
         }
@@ -2075,7 +2149,7 @@ mod tests {
         });
         let mut rmi = vec![0i32; max_rows];
         let mut masks = vec![-1i32; max_rows * 2];
-        evaluate_frame_lanes(&lanes, &mut slots, &mut rmi, &mut masks, 4, 0, 2);
+        evaluate_frame_lanes(&lanes, &mut slots, &mut rmi, &mut masks, 4, 2);
 
         // Slot 1 caught up [5, 6] -> row 0 expects 7, draft 0 == 7 -> row 1 expects 8,
         // draft 1 == 99 != 8 -> rows 2 and 3 are unreachable and alias last reachable row 1 (index 1).
@@ -2138,7 +2212,7 @@ mod tests {
         });
         let mut rmi = vec![-1i32; 8];
         let mut masks = vec![-1i32; 8];
-        evaluate_frame_lanes(&lanes, &mut slots, &mut rmi, &mut masks, 4, 0, 1);
+        evaluate_frame_lanes(&lanes, &mut slots, &mut rmi, &mut masks, 4, 1);
 
         // Slot 0 failed closed (zero masks); slot 1 received exact masks for tokens 3 and 4.
         assert!(slots[0].as_ref().unwrap().error.is_some());
@@ -2195,7 +2269,7 @@ mod tests {
         });
         let mut rmi = vec![-1i32; 10];
         let mut masks = vec![-1i32; 6];
-        evaluate_frame_lanes(&lanes_overflow_first, &mut slots, &mut rmi, &mut masks, 6, 0, 1);
+        evaluate_frame_lanes(&lanes_overflow_first, &mut slots, &mut rmi, &mut masks, 6, 1);
 
         assert!(slots[0].as_ref().unwrap().error.is_some());
         assert!(slots[1].as_ref().unwrap().error.is_none());
@@ -2250,7 +2324,7 @@ mod tests {
         });
         let mut rmi = vec![-1i32; 5];
         let mut masks = vec![-1i32; 4];
-        evaluate_frame_lanes(&lanes_fit_first, &mut slots, &mut rmi, &mut masks, 4, 0, 1);
+        evaluate_frame_lanes(&lanes_fit_first, &mut slots, &mut rmi, &mut masks, 4, 1);
 
         assert!(slots[0].as_ref().unwrap().error.is_none());
         assert!(slots[1].as_ref().unwrap().error.is_some());
@@ -2277,7 +2351,6 @@ mod tests {
                 mask_words: 1,
                 commit_token_capacity: 8,
                 readiness_interval: None,
-                vocab_word_offset: 0,
             },
             4,
             8,
@@ -2409,8 +2482,8 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_rejects_nonzero_vocab_word_offset_and_single_pass_aliases_masks() {
-        let mut desc = Descriptor {
+    fn single_pass_aliases_identical_and_unconstrained_masks() {
+        let desc = Descriptor {
             mailbox_buffer: "mb".into(),
             row_mask_index_buffer: "rmi".into(),
             masks_buffer: "masks".into(),
@@ -2419,11 +2492,7 @@ mod tests {
             mask_words: 4,
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 1,
         };
-        let err = desc.validate(4, 8).unwrap_err().to_string();
-        assert!(err.contains("vocab_word_offset"), "{err}");
-        desc.vocab_word_offset = 0;
         desc.validate(4, 8).unwrap();
 
         struct FixedRows(Vec<Vec<i32>>);
@@ -2488,10 +2557,115 @@ mod tests {
             &mut row_mask_index,
             &mut compact_masks,
             8,
-            0,
             4,
         );
         assert_eq!(&row_mask_index[..5], &[-1, 1, 1, 3, -1]);
+    }
+
+    #[test]
+    fn malformed_commit_carryover_fields_fail_closed_without_advancing_commit_seq() {
+        let req_cap = 2;
+        let max_rows = 8;
+        let commit_cap = 4;
+        let total = mailbox_words(req_cap, commit_cap).unwrap();
+        let b0 = MAILBOX_HEADER_WORDS;
+
+        let make_base = || {
+            let mut words = vec![0i64; total];
+            words[0] = 1; // lane_count
+            words[1] = 2; // packed_rows
+            words[b0] = 0; // slot
+            words[b0 + 1] = 1; // generation
+            words[b0 + 2] = 0; // row_offset
+            words[b0 + 3] = 2; // row_count
+            words[b0 + 4] = 42; // last_commit_seq
+            words[b0 + 5] = 2; // emitted_count
+            words[b0 + LANE_HEADER_WORDS] = 10;
+            words[b0 + LANE_HEADER_WORDS + 1] = 11;
+            words
+        };
+
+        let mut scratch = WorkerScratch::default();
+
+        // Negative last_commit_seq must fail closed.
+        let mut neg_seq = make_base();
+        neg_seq[b0 + 4] = -1;
+        assert!(decode_mailbox_lanes(&neg_seq, req_cap, max_rows, commit_cap).is_err());
+        assert!(
+            decode_mailbox_into_scratch(&neg_seq, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
+
+        // Negative emitted_count must fail closed.
+        let mut neg_count = make_base();
+        neg_count[b0 + 5] = -1;
+        assert!(decode_mailbox_lanes(&neg_count, req_cap, max_rows, commit_cap).is_err());
+        assert!(
+            decode_mailbox_into_scratch(&neg_count, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
+
+        // emitted_count > commit_token_capacity must fail closed.
+        let mut oob_count = make_base();
+        oob_count[b0 + 5] = (commit_cap + 1) as i64;
+        assert!(decode_mailbox_lanes(&oob_count, req_cap, max_rows, commit_cap).is_err());
+        assert!(
+            decode_mailbox_into_scratch(&oob_count, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
+
+        // Invalid emitted token word (e.g. -1 sentinel or > u32::MAX) must fail closed
+        // without advancing applied_commit_seq so authoritative confirm_committed still applies.
+        for bad_word in [-1i64, i64::from(u32::MAX) + 1] {
+            let mut bad_tok = make_base();
+            bad_tok[b0 + LANE_HEADER_WORDS + 1] = bad_word;
+            assert!(decode_mailbox_lanes(&bad_tok, req_cap, max_rows, commit_cap).is_err());
+            assert!(
+                decode_mailbox_into_scratch(&bad_tok, req_cap, max_rows, commit_cap, &mut scratch)
+                    .is_err()
+            );
+        }
+
+        // End-to-end verification: rejecting the malformed mailbox leaves applied_commit_seq
+        // untouched so the subsequent authoritative confirm_committed(seq=42) applies both tokens.
+        let mut slots: [Option<SlotEntry>; REQUEST_LANES] = std::array::from_fn(|_| None);
+        slots[0] = Some(SlotEntry {
+            generation: 1,
+            applied_commit_seq: 0,
+            evaluator: Box::new(DeterministicSequenceEvaluator {
+                allowed_sequence: vec![10, 11, 12],
+                pos: 0,
+                fail_at: None,
+            }),
+            error: None,
+        });
+        let mut bad_tok = make_base();
+        bad_tok[b0 + LANE_HEADER_WORDS + 1] = -1;
+        assert!(
+            decode_mailbox_into_scratch(&bad_tok, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
+        assert_eq!(slots[0].as_ref().unwrap().applied_commit_seq, 0);
+        apply_slot_confirm_committed(&mut slots, 0, 1, 42, &[10, 11]);
+        let entry = slots[0].as_ref().unwrap();
+        assert_eq!(entry.applied_commit_seq, 42);
+        assert!(entry.error.is_none());
+    }
+
+    #[test]
+    fn committed_tokens_inline_and_spill_preserve_order() {
+        let mut tokens = CommittedTokens::default();
+        for tok in 0..INLINE_COMMITTED_TOKENS as u32 {
+            tokens.push(tok);
+        }
+        assert!(matches!(tokens, CommittedTokens::Inline { .. }));
+        assert_eq!(tokens.len(), INLINE_COMMITTED_TOKENS);
+        tokens.push(99);
+        assert!(matches!(tokens, CommittedTokens::Spill(_)));
+        assert_eq!(tokens.len(), INLINE_COMMITTED_TOKENS + 1);
+        assert_eq!(tokens[INLINE_COMMITTED_TOKENS], 99);
+        tokens.clear();
+        assert!(tokens.is_empty());
     }
 }
 
@@ -2718,7 +2892,7 @@ mod lifecycle_tests {
                 .unwrap();
                 let mut rmi = vec![-1i32; Self::MAX_ROWS];
                 let mut masks = vec![0i32; Self::MAX_ROWS];
-                evaluate_frame_lanes(&lanes, &mut h.slots, &mut rmi, &mut masks, packed, 0, 1);
+                evaluate_frame_lanes(&lanes, &mut h.slots, &mut rmi, &mut masks, packed, 1);
                 h.stage[parity] = 3;
             });
         }
@@ -2999,7 +3173,6 @@ mod cuda_tests {
             mask_words,
             commit_token_capacity: commit_cap,
             readiness_interval: None,
-            vocab_word_offset: 0,
         };
         let controller = Controller::new(desc, req_cap, commit_cap, ctx_usize, device).unwrap();
         let binding = Binding {

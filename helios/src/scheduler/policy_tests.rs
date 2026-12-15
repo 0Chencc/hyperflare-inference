@@ -14658,3 +14658,174 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
         );
     }
 }
+
+#[test]
+fn mixed_resize_prefill_and_discovery_respect_async_grammar_coverage() {
+    use crate::execution::GraphDescriptor;
+
+    let build = |measured: bool| {
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 4_096,
+                prefill_chunk_size: 2_048,
+                pages: 1_024,
+                snapshots: 8,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                // Only Mixed(2, 1, 2048) declares grammar_delivery; Mixed(2, 1, 1024) does not.
+                async_grammar_graphs: vec![
+                    (GraphKind::Decode, 1, 0, 1, 0, 0),
+                    (GraphKind::Prefill, 1, 0, 512, 0, 0),
+                    (GraphKind::Prefill, 1, 0, 1024, 0, 0),
+                    (GraphKind::Prefill, 1, 0, 2048, 0, 0),
+                    (GraphKind::TerminalPrefill, 1, 0, 512, 0, 0),
+                    (GraphKind::TerminalPrefill, 1, 0, 1024, 0, 0),
+                    (GraphKind::TerminalPrefill, 1, 0, 2048, 0, 0),
+                    (GraphKind::Mixed, 2, 0, 1, 0, 2048),
+                ],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.policy = PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::default()
+        };
+        s.prefill_graphs(&[512, 1024, 2048]).unwrap();
+        s.terminal_prefill_graphs(&[512, 1024, 2048]).unwrap();
+        s.mixed_graphs(&[(2, 1, 1024), (2, 1, 2048)]).unwrap();
+        let mk = |name: &str,
+                  kind: GraphKind,
+                  batch: usize,
+                  cap: usize,
+                  prefill: usize,
+                  handle: usize,
+                  ns: u64,
+                  gd: bool| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: prefill,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: gd,
+        };
+        let mut graphs = vec![
+            mk("init-1", GraphKind::Init, 1, 1, 0, 1, MS, false),
+            mk("decode-1", GraphKind::Decode, 1, 1, 0, 2, 20 * MS, true),
+            mk("snap-1", GraphKind::Snapshot, 1, 1, 0, 3, MS, false),
+            mk("p-512", GraphKind::Prefill, 1, 512, 0, 10, 10 * MS, true),
+            mk("p-1024", GraphKind::Prefill, 1, 1024, 0, 4, 25 * MS, true),
+            mk("p-2048", GraphKind::Prefill, 1, 2048, 0, 5, 40 * MS, true),
+            mk("t-512", GraphKind::TerminalPrefill, 1, 512, 0, 11, 11 * MS, true),
+            mk("t-1024", GraphKind::TerminalPrefill, 1, 1024, 0, 6, 26 * MS, true),
+            mk("t-2048", GraphKind::TerminalPrefill, 1, 2048, 0, 7, 41 * MS, true),
+        ];
+        if measured {
+            // Keep Mixed graphs strictly faster than solo prefill/decode, and close enough in
+            // latency that a 2-lane Mixed(2, 1, 2048) (prefill + decoder) outranks a 1-lane
+            // Mixed(2, 1, 1024) (prefill only) before resize_prefill runs.
+            graphs.push(mk("m-1024", GraphKind::Mixed, 2, 1, 1024, 8, 5_900_000, false));
+            graphs.push(mk("m-2048", GraphKind::Mixed, 2, 1, 2048, 9, 6_000_000, true));
+        } else {
+            graphs.push(mk("m-1024", GraphKind::Mixed, 2, 1, 1024, 8, 0, false));
+            graphs.push(mk("m-2048", GraphKind::Mixed, 2, 1, 2048, 9, 0, true));
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s
+    };
+
+    // Case 1 & 2: checkpoint-cut adjustment in resize_prefill must not shrink Mixed(2, 1, 2048)
+    // down to Mixed(2, 1, 1024) (which lacks grammar_delivery) when either the prefill lane or
+    // the decode lane runs with async_grammar == true.
+    for (label, prefill_async, decode_async) in [
+        ("prefill lane async_grammar", true, false),
+        ("decode lane async_grammar", false, true),
+    ] {
+        let mut s = build(true);
+        let decoder = add(&mut s, 1, 256, 64);
+        ready(&mut s, &[decoder]);
+        if decode_async {
+            let req = s.request_mut(decoder).unwrap();
+            req.grammar_constrained = true;
+            req.async_grammar = true;
+        }
+        let prefill = add(&mut s, 2, 1024, 64);
+        {
+            let req = s.request_mut(prefill).unwrap();
+            req.message_boundaries = vec![768, 1024];
+            if prefill_async {
+                req.grammar_constrained = true;
+                req.async_grammar = true;
+            }
+        }
+        initialize(&mut s, prefill);
+        // Exhaust free snapshots so estimated_checkpoint_cut (768) differs from
+        // checkpoint_cut (1024), forcing available_plan_inner through resize_prefill.
+        s.free_snapshots.clear();
+        {
+            let req = s.request(prefill).unwrap();
+            assert_eq!(s.estimated_checkpoint_cut(req), Some(768));
+            assert_eq!(s.checkpoint_cut(req), Some(1024));
+            assert_eq!(s.prefill_work(req, 2048), 768);
+            assert_eq!(s.prefill_work_through(req, 2048, Some(1024)), 1024);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Mixed, "{label}: expected Mixed plan");
+        assert_eq!(
+            plan.lanes.len(),
+            2,
+            "{label}: expected both prefill and decode lanes in Mixed plan"
+        );
+        let mixed_step = plan.step.mixed.as_ref().unwrap();
+        assert_eq!(
+            mixed_step.prefill_capacity, 2048,
+            "{label}: resize_prefill must not shrink onto Mixed(2, 1, 1024) without grammar_delivery"
+        );
+        assert_eq!(plan.lanes[mixed_step.prefill_row.unwrap()].tokens, 1024);
+    }
+
+    // Case 3: unmeasured Mixed(2, 1, 2048) discovery must not be suppressed by smaller
+    // Mixed(2, 1, 1024) when Mixed(2, 1, 1024) is disallowed for active async-grammar requests.
+    let mut s = build(false);
+    let decoder = add(&mut s, 1, 256, 64);
+    ready(&mut s, &[decoder]);
+    {
+        let req = s.request_mut(decoder).unwrap();
+        req.grammar_constrained = true;
+        req.async_grammar = true;
+    }
+    let prefill = add(&mut s, 2, 1024, 64);
+    {
+        let req = s.request_mut(prefill).unwrap();
+        req.grammar_constrained = true;
+        req.async_grammar = true;
+    }
+    initialize(&mut s, prefill);
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        plan.kind,
+        GraphKind::Mixed,
+        "unmeasured Mixed(2, 1, 2048) must be discovered when Mixed(2, 1, 1024) lacks grammar_delivery"
+    );
+    assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
+}

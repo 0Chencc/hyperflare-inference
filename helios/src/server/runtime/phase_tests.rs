@@ -9093,7 +9093,6 @@ fn async_grammar_reclaims_and_advances_grammar_across_thinking_budget_cut() {
                 mask_words: vocab_words,
                 commit_token_capacity: 8,
                 readiness_interval: None,
-                vocab_word_offset: 0,
             },
             fixture.config.limits.request_capacity(),
             8,
@@ -9309,7 +9308,6 @@ fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
             mask_words: fixture.config.contract.vocabulary.div_ceil(32),
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 0,
         },
         fixture.config.limits.request_capacity(),
         8,
@@ -9412,7 +9410,6 @@ fn async_grammar_preemption_error_isolates_affected_request_without_crashing_wor
             mask_words: vocab_words,
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 0,
         },
         fixture.config.limits.request_capacity(),
         8,
@@ -9423,7 +9420,7 @@ fn async_grammar_preemption_error_isolates_affected_request_without_crashing_wor
     let (sender, receiver) = mpsc::channel();
     let (mut req_a, mut gen_a) = fixture.incoming(vec![0, 1], 4);
     req_a.prompt.grammar = Some(grammar_a);
-    let (mut req_b, _gen_b) = fixture.incoming(vec![0, 1], 4);
+    let (mut req_b, _gen_b) = fixture.incoming(vec![0, 2], 4);
     req_b.prompt.grammar = Some(grammar_b);
     sender.send(WorkerMessage::Text(vec![req_a, req_b])).unwrap();
 
@@ -9469,7 +9466,6 @@ fn async_grammar_missing_evaluator_fails_closed_on_preemption_and_reasoning_cut(
             mask_words: vocab_words,
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 0,
         },
         fixture.config.limits.request_capacity(),
         8,
@@ -9548,7 +9544,6 @@ fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests()
             mask_words: vocab_words,
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 0,
         },
         fixture.config.limits.request_capacity(),
         8,
@@ -9604,6 +9599,104 @@ fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests()
         }
     }
     assert_eq!(async_grammar_coverage(&manifest), (false, false));
+
+    // Per-shape Prefill <-> TerminalPrefill pairing check:
+    // Re-enable Decode grammar_delivery and test paired vs unpaired solo/packed Prefill shapes.
+    for g in &mut manifest.graphs {
+        if matches!(
+            g.kind,
+            GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::Resume
+                | GraphKind::Decode
+                | GraphKind::Speculative
+                | GraphKind::ScoredPrefill
+        ) {
+            g.grammar_delivery = true;
+        }
+    }
+    let mk_prefill = |name: &str,
+                      kind: GraphKind,
+                      batch: usize,
+                      tokens: usize,
+                      packed: usize,
+                      gd: bool,
+                      handle: usize| GraphDescriptor {
+        grammar_delivery: gd,
+        tuned_bindings: vec![],
+        output_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: packed,
+        name: name.into(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        batch_capacity: batch,
+        token_capacity: tokens,
+        prefill_capacity: 0,
+        input_bindings: vec![],
+        handle,
+        estimated_duration_ns: 1_000,
+    };
+    // Add a paired solo TerminalPrefill(1, 512, 0) + non-terminal Prefill(1, 512, 0) without
+    // grammar_delivery: the paired Prefill never samples, so standard coverage stays true.
+    manifest.graphs.push(mk_prefill(
+        "terminal_prefill_512",
+        GraphKind::TerminalPrefill,
+        1,
+        512,
+        0,
+        true,
+        100,
+    ));
+    manifest.graphs.push(mk_prefill(
+        "prefill_512_paired",
+        GraphKind::Prefill,
+        1,
+        512,
+        0,
+        false,
+        101,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // An unpaired solo Prefill(1, 256, 0) without grammar_delivery remains terminal-capable even
+    // though TerminalPrefill(1, 512, 0) exists, so coverage must fail closed to (false, false).
+    manifest.graphs.push(mk_prefill(
+        "prefill_256_unpaired",
+        GraphKind::Prefill,
+        1,
+        256,
+        0,
+        false,
+        102,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (false, false));
+    manifest.graphs.pop();
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // An unpaired packed Prefill(4, 128, 512) without grammar_delivery must also disable coverage
+    // until paired with TerminalPrefill(4, 128, 512, grammar_delivery=true).
+    manifest.graphs.push(mk_prefill(
+        "packed_prefill_4x128x512",
+        GraphKind::Prefill,
+        4,
+        128,
+        512,
+        false,
+        103,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (false, false));
+    manifest.graphs.push(mk_prefill(
+        "packed_terminal_4x128x512",
+        GraphKind::TerminalPrefill,
+        4,
+        128,
+        512,
+        true,
+        104,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
 
     // Verify admission behavior: standard request gets async grammar (GrammarEnabled=0) while
     // prompt_logprobs request on (true, false) core falls back to sync grammar (GrammarEnabled=1).
@@ -9678,7 +9771,6 @@ fn async_grammar_admits_selene_inbound_prefix_hit_and_preserves_grammar_across_r
             mask_words: vocab_words,
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 0,
         },
         fixture.config.limits.request_capacity(),
         8,
@@ -19177,7 +19269,7 @@ fn intra_batch_fanout_reuses_prompt_checkpoint_across_anchor_budget_and_failure_
         let mut extended = prompt.clone();
         extended.push(1);
         worker
-            .park_with_tokens_and_mask(leader_slot, extended, 1, 3, false, None, false, None)
+            .park_with_tokens_and_mask(leader_slot, extended, 1, 3, false, None)
             .unwrap();
         assert_eq!(worker.parked.len(), 1);
         assert!(

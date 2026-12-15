@@ -2604,10 +2604,14 @@ fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
     if manifest.grammar_delivery.is_none() {
         return (false, false);
     }
-    let has_terminal_prefill = manifest
-        .graphs
-        .iter()
-        .any(|g| g.kind == GraphKind::TerminalPrefill);
+    let has_paired_terminal_prefill = |prefill: &crate::execution::GraphDescriptor| {
+        manifest.graphs.iter().any(|g| {
+            g.kind == GraphKind::TerminalPrefill
+                && g.batch_capacity == prefill.batch_capacity
+                && g.token_capacity == prefill.token_capacity
+                && g.packed_token_capacity == prefill.packed_token_capacity
+        })
+    };
     let has_async_decode = manifest.graphs.iter().any(|g| {
         matches!(g.kind, GraphKind::Decode | GraphKind::Speculative) && g.grammar_delivery
     });
@@ -2622,7 +2626,7 @@ fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
                         | GraphKind::Resume
                         | GraphKind::Decode
                         | GraphKind::Speculative
-                ) || (g.kind == GraphKind::Prefill && !has_terminal_prefill)
+                ) || (g.kind == GraphKind::Prefill && !has_paired_terminal_prefill(g))
             })
             .all(|g| g.grammar_delivery);
     let scored = standard
@@ -4576,7 +4580,11 @@ impl<'a> Worker<'a> {
         let mut guard_transitions: Vec<GuardTransition> = Vec::new();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
-        let mut async_committed: Vec<(usize, u64, Vec<u32>)> = Vec::new();
+        let mut async_committed_gen = [0u64; crate::execution::REQUEST_LANES];
+        let mut async_committed_tokens: [crate::grammar_delivery::CommittedTokens;
+            crate::execution::REQUEST_LANES] =
+            std::array::from_fn(|_| crate::grammar_delivery::CommittedTokens::default());
+        let mut async_committed_mask = 0u64;
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
@@ -4595,13 +4603,15 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 if request.async_grammar {
-                    if let Some((_, _, tokens)) =
-                        async_committed.iter_mut().find(|(s, g, _)| *s == slot && *g == token.request.generation)
+                    let bit = 1u64 << slot;
+                    if async_committed_mask & bit == 0
+                        || async_committed_gen[slot] != token.request.generation
                     {
-                        tokens.push(token.token);
-                    } else {
-                        async_committed.push((slot, token.request.generation, vec![token.token]));
+                        async_committed_mask |= bit;
+                        async_committed_gen[slot] = token.request.generation;
+                        async_committed_tokens[slot].clear();
                     }
+                    async_committed_tokens[slot].push(token.token);
                 }
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
                 if let Some(decision) = request
@@ -4922,12 +4932,18 @@ impl<'a> Worker<'a> {
             }
         }
         if let Some(controller) = &self.grammar_delivery {
-            for (slot, generation, tokens) in async_committed {
+            let mut mask = async_committed_mask;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let generation = async_committed_gen[slot];
                 if !stopped
                     .iter()
                     .any(|h| h.slot as usize == slot && h.generation == generation)
                 {
-                    let _ = controller.confirm_committed(slot, generation, completion.fence.0, tokens);
+                    let tokens = std::mem::take(&mut async_committed_tokens[slot]);
+                    let _ =
+                        controller.confirm_committed(slot, generation, completion.fence.0, tokens);
                 }
             }
         }

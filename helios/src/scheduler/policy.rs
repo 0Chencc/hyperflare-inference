@@ -3870,6 +3870,7 @@ impl RequestScheduler {
                                     && w == width
                                     && smaller < prefill
                                     && self.prefill_work(r, smaller) == work
+                                    && self.mixed_allows_request(r, b, w, smaller)
                             })
                         {
                             continue;
@@ -3911,10 +3912,19 @@ impl RequestScheduler {
                 (mask, expected)
             };
             let skip_unmeasured_decode = decode_ns == 0
-                && self
-                    .mixed_catalog
-                    .iter()
-                    .any(|&(b, w, smaller)| b == batch && w == width && smaller < prefill);
+                && self.mixed_catalog.iter().any(|&(b, w, smaller)| {
+                    b == batch
+                        && w == width
+                        && smaller < prefill
+                        && decoder_slots[..decoder_count].iter().any(|&slot| {
+                            self.mixed_allows_request(
+                                self.slots[slot].request.as_ref().unwrap(),
+                                b,
+                                w,
+                                smaller,
+                            )
+                        })
+                });
             if prompt_slot.is_none() && !skip_unmeasured_decode {
                 let (decode_mask, decode_expected) = score_decoders(decode_ns, batch);
                 if decode_mask != 0 {
@@ -4633,7 +4643,17 @@ impl RequestScheduler {
             let catalog = self.mixed_catalog.iter()
                 .filter(|&&(batch, width, _)| batch == candidate.batch && width == candidate.capacity)
                 .map(|&(_, _, prefill)| prefill)
-                .filter(|&prefill| max_prefill_capacity.is_none_or(|cap| prefill <= cap));
+                .filter(|&prefill| {
+                    max_prefill_capacity.is_none_or(|cap| prefill <= cap)
+                        && bits(candidate.mask).all(|slot| {
+                            self.mixed_allows_request(
+                                self.slots[slot].request.as_ref().unwrap(),
+                                candidate.batch,
+                                candidate.capacity,
+                                prefill,
+                            )
+                        })
+                });
             let max_prefill = if age_price > 0.0 {
                 candidate.prefill_capacity.min(catalog.clone().max()?)
             } else {

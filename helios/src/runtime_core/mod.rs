@@ -2795,7 +2795,6 @@ impl NativeResources {
                     mask_words: gd.mask_words as usize,
                     commit_token_capacity: gd.commit_token_capacity as usize,
                     readiness_interval: gd.readiness_interval.map(|v| v as usize),
-                    vocab_word_offset: gd.vocab_word_offset as usize,
                 };
                 let controller = crate::grammar_delivery::Controller::new(
                     descriptor,

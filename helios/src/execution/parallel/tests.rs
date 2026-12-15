@@ -904,7 +904,6 @@ fn socket_parallel_execution_rejects_grammar_delivery() {
             mask_words: 4,
             commit_token_capacity: 16,
             readiness_interval: None,
-            vocab_word_offset: 0,
         },
         manifest.request_capacity(),
         manifest.completion_token_capacity,

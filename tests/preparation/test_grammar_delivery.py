@@ -33,7 +33,6 @@ def test_mailbox_geometry_and_spec_validation():
         mask_words=16,
         commit_token_capacity=8,
         readiness_interval=0,
-        vocab_word_offset=0,
     )
     d = spec.to_manifest_dict()
     assert d["mailbox_buffer"] == "grammar_proposal_mailbox"
@@ -53,17 +52,6 @@ def test_mailbox_geometry_and_spec_validation():
             ready_event="ready",
             max_packed_rows=8,
             mask_words=4,
-        )
-
-    with pytest.raises(ValueError, match="vocab_word_offset"):
-        GrammarDeliverySpec(
-            mailbox_buffer="mb",
-            row_mask_index_buffer="rmi",
-            masks_buffer="masks",
-            ready_event="ready",
-            max_packed_rows=8,
-            mask_words=4,
-            vocab_word_offset=4,
         )
 
 
@@ -204,18 +192,30 @@ def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity()
             grammar_delivery=spec,
         )
 
+    # Text-forward mixed graphs that publish and wait auto-promote to grammar_delivery=True.
+    pe_mixed = PreparedExecution(
+        device=0,
+        max_active=4,
+        graphs={"mixed2x1p64": graph_with(good_trace)},
+        buffers=bufs,
+        signatures={
+            "mixed2x1p64": GraphSignature(
+                "mixed", 2, 1, inputs=("prefill_row",), prefill_capacity=64, speculation_enabled=False
+            )
+        },
+        export_events={"grammar_ready": ev_handle},
+        grammar_delivery=spec,
+    )
+    assert pe_mixed.signatures["mixed2x1p64"].grammar_delivery is True
+
     # Non-text-forward graph waiting on grammar_ready must fail closed.
     with pytest.raises(ValueError, match="non-text-forward"):
         PreparedExecution(
             device=0,
             max_active=4,
-            graphs={"mixed2x1p64": graph_with(good_trace)},
+            graphs={"init4": graph_with(good_trace)},
             buffers=bufs,
-            signatures={
-                "mixed2x1p64": GraphSignature(
-                    "mixed", 2, 1, inputs=("prefill_row",), prefill_capacity=64, speculation_enabled=False
-                )
-            },
+            signatures={"init4": GraphSignature("init", 4, 1)},
             export_events={"grammar_ready": ev_handle},
             grammar_delivery=spec,
         )

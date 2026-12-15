@@ -957,8 +957,6 @@ message GrammarDelivery {
   uint32 commit_token_capacity = 7;
   // Zero-based interval index inside `readiness_timestamps`, when recorded for grammar delivery.
   optional uint32 readiness_interval = 8;
-  // Starting 32-bit word offset into the vocabulary bitmask (zero for replicated sampling).
-  uint32 vocab_word_offset = 9;
 }
 message AsyncTransfer {
   // Channel name, nonempty and unique within the rank.

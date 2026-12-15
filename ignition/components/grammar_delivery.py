@@ -508,7 +508,6 @@ class GrammarDeliveryState:
     commit_token_capacity: int
     single_row_offsets: torch.Tensor
     single_row_counts: torch.Tensor
-    vocab_word_offset: int = 0
     timings: ReadinessTimings | None = None
     readiness_interval: int | None = None
     event_name: str = "grammar_ready"
@@ -523,7 +522,6 @@ class GrammarDeliveryState:
         vocab_size: int,
         commit_token_capacity: int = 8,
         mask_words: int | None = None,
-        vocab_word_offset: int = 0,
         frame: torch.Tensor | None = None,
         timings: ReadinessTimings | None = None,
         readiness_interval: int | None = None,
@@ -549,8 +547,6 @@ class GrammarDeliveryState:
         words = triton.cdiv(vocab_size, 32) if mask_words is None else mask_words
         if type(words) is not int or words < 1:
             raise ValueError("mask_words must be a positive integer")
-        if type(vocab_word_offset) is not int or vocab_word_offset != 0:
-            raise ValueError("vocab_word_offset must be 0 on single-rank cores")
         if timings is None and frame is not None:
             if readiness_interval not in (None, 0):
                 raise ValueError("auto-allocated grammar readiness timings use readiness_interval=0")
@@ -599,7 +595,6 @@ class GrammarDeliveryState:
             commit_token_capacity=commit_token_capacity,
             single_row_offsets=single_row_offsets,
             single_row_counts=single_row_counts,
-            vocab_word_offset=vocab_word_offset,
             timings=timings,
             readiness_interval=readiness_interval,
             event_name=event_name,
@@ -685,7 +680,6 @@ class GrammarDeliveryState:
             "max_packed_rows": self.max_packed_rows,
             "mask_words": self.mask_words,
             "commit_token_capacity": self.commit_token_capacity,
-            "vocab_word_offset": self.vocab_word_offset,
         }
         if self.readiness_interval is not None:
             result["readiness_interval"] = self.readiness_interval

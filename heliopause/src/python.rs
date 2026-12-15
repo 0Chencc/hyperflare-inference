@@ -380,16 +380,6 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                     }
                     Err(error) => return Err(error),
                 },
-                vocab_word_offset: match gd.get_item("vocab_word_offset") {
-                    Ok(v) if !v.is_none() => v.extract::<usize>()?,
-                    Ok(_) => 0,
-                    Err(error)
-                        if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) =>
-                    {
-                        0
-                    }
-                    Err(error) => return Err(error),
-                },
             };
             let request_capacity = max_active.checked_next_power_of_two().ok_or_else(|| {
                 PyValueError::new_err("max_active overflow while sizing grammar delivery")

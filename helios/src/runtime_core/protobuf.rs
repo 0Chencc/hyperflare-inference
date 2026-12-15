@@ -378,7 +378,6 @@ pub(super) fn validate_grammar_delivery(core: &Core, execution: &wire::Execution
         mask_words: gd.mask_words as usize,
         commit_token_capacity: gd.commit_token_capacity as usize,
         readiness_interval: gd.readiness_interval.map(|v| v as usize),
-        vocab_word_offset: gd.vocab_word_offset as usize,
     };
     desc.validate(req_cap, completion_cap)
         .map_err(|error| invalid(error.to_string()))?;
@@ -1434,7 +1433,6 @@ mod tests {
             mask_words: 8,
             commit_token_capacity: 8,
             readiness_interval: Some(0),
-            vocab_word_offset: 4,
         };
         let exec = wire::Execution {
             abi_version: 6,
@@ -1516,7 +1514,6 @@ mod tests {
                     mask_words: 8,
                     commit_token_capacity: 8,
                     readiness_interval: None,
-                    vocab_word_offset: 0,
                 }),
                 ..Default::default()
             };
@@ -1572,9 +1569,6 @@ mod tests {
         assert!(validate_grammar_delivery(&c_dev, &e_dev).is_err());
         let (c_missing, e_missing) = make(Memory::MappedHost, false, true);
         assert!(validate_grammar_delivery(&c_missing, &e_missing).is_err());
-        let (c_sharded, mut e_sharded) = make(Memory::MappedHost, true, true);
-        e_sharded.grammar_delivery.as_mut().unwrap().vocab_word_offset = 4;
-        assert!(validate_grammar_delivery(&c_sharded, &e_sharded).is_err());
     }
 
     #[cfg(feature = "server")]

@@ -56,7 +56,6 @@ class GrammarDeliverySpec:
     mask_words: int
     commit_token_capacity: int = 8
     readiness_interval: int | None = None
-    vocab_word_offset: int = 0
 
     def __post_init__(self):
         for name in ("mailbox_buffer", "row_mask_index_buffer", "masks_buffer", "ready_event"):
@@ -69,8 +68,6 @@ class GrammarDeliverySpec:
             value = getattr(self, name)
             if type(value) is not int or not 0 < value < (1 << 32):
                 raise ValueError(f"grammar delivery {name} must be a positive uint32")
-        if type(self.vocab_word_offset) is not int or self.vocab_word_offset != 0:
-            raise ValueError("grammar delivery requires vocab_word_offset == 0 on single-rank cores")
         if self.readiness_interval is not None and (
             type(self.readiness_interval) is not int or not 0 <= self.readiness_interval < 64
         ):
@@ -85,7 +82,6 @@ class GrammarDeliverySpec:
             "max_packed_rows": self.max_packed_rows,
             "mask_words": self.mask_words,
             "commit_token_capacity": self.commit_token_capacity,
-            "vocab_word_offset": self.vocab_word_offset,
         }
         if self.readiness_interval is not None:
             result["readiness_interval"] = self.readiness_interval
@@ -731,6 +727,7 @@ class PreparedExecution(PreparedGraphBundle):
                         "decode",
                         "resume",
                         "speculative",
+                        "mixed",
                     ):
                         raise ValueError(
                             f"non-text-forward graph {name!r} ({sig.kind}) cannot wait on "

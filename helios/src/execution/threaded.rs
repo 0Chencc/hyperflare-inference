@@ -2069,7 +2069,6 @@ mod tests {
                     mask_words: 4,
                     commit_token_capacity: 8,
                     readiness_interval: Some(0),
-                    vocab_word_offset: 0,
                 },
                 4,
                 8,

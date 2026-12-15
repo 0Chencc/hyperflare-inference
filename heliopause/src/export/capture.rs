@@ -7580,7 +7580,6 @@ mod tests {
             mask_words: 8,
             commit_token_capacity: 8,
             readiness_interval: None,
-            vocab_word_offset: 0,
         });
         execution.graphs.push(wire::ExecutionGraph {
             name: "speculative1x8".into(),

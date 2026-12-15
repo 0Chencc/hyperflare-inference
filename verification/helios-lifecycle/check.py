@@ -759,17 +759,10 @@ def main():
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
                 ("grammar toggle with pending work",
-                 "        if request.pending != 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())\n"
-                 "        {\n"
-                 "            return Err(\n"
-                 "                \"grammar constraint mode requires a live request with no pending GPU work\".into(),",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())\n"
-                 "        {\n"
-                 "            return Err(\n"
-                 "                \"grammar constraint mode requires a live request with no pending GPU work\".into(),",
+                 "        if request.pending != 0 || phase_blocked {\n"
+                 "            return Err(message.into());",
+                 "        if phase_blocked {\n"
+                 "            return Err(message.into());",
                  "set_grammar_constrained accepted a request with pending GPU work"),
                 ("finish_for_park with pending work",
                  "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",

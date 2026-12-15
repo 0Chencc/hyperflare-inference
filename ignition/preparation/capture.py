@@ -1252,7 +1252,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             graph._flare_min_compute_sms = min_compute_sms
                         if coop_policies:
                             graph._flare_cooperative_grid_policies = dict(coop_policies)
-                        graph._flare_grammar_trace = grammar_trace.freeze()
+                        frozen_trace = grammar_trace.freeze()
+                        if (
+                            frozen_trace.published_mailboxes
+                            or frozen_trace.waited_events
+                            or hasattr(graph, "__dict__")
+                        ):
+                            graph._flare_grammar_trace = frozen_trace
                         _register_captured_graph(graph, name=name, device=device, stream=stream)
                         graphs[name] = graph
                         graph = None
