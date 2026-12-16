@@ -7,10 +7,11 @@
 //! OpenAI & vLLM-Omni Speech HTTP API (`/v1/audio/speech`, `/v1/audio/voices`)
 //! backed by autoregressive `AUDIO_PCM_F32` streaming and a filesystem voice store.
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,12 @@ pub struct VoiceRecord {
     pub ref_text: Option<String>,
 }
 
+#[derive(Default)]
+struct VoiceNameIndex {
+    name_to_id: HashMap<String, String>,
+    generation: u64,
+}
+
 /// Filesystem-indexed store for uploaded zero-shot voice-cloning references.
 ///
 /// Each voice is persisted as `<dir>/<id>.json` and `<dir>/<id>.wav`.
@@ -67,7 +74,8 @@ pub struct VoiceStore {
     max_voices: usize,
     run_nonce: u32,
     counter: AtomicU64,
-    lock: Mutex<()>,
+    write_lock: Mutex<()>,
+    name_index: Mutex<VoiceNameIndex>,
 }
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -90,7 +98,8 @@ impl VoiceStore {
             max_voices: DEFAULT_VOICE_STORE_MAX_VOICES,
             run_nonce,
             counter: AtomicU64::new(1),
-            lock: Mutex::new(()),
+            write_lock: Mutex::new(()),
+            name_index: Mutex::new(VoiceNameIndex::default()),
         })
     }
 
@@ -140,9 +149,8 @@ impl VoiceStore {
     }
 
     pub fn list(&self) -> Vec<VoiceRecord> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<VoiceRecord> = self
-            .list_unlocked()
+            .list_on_disk()
             .into_iter()
             .filter(|record| self.wav_path(&record.id).is_file())
             .collect();
@@ -153,8 +161,7 @@ impl VoiceStore {
     #[cfg(test)]
     pub fn get(&self, id: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
         Self::validate_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.load_unlocked(id)
+        self.load_by_id(id)
     }
 
     /// Resolve a stored reference voice by its generated ID (`voice_...`) or user-chosen name.
@@ -169,35 +176,62 @@ impl VoiceStore {
                 "invalid voice identifier",
             ));
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if Self::validate_id(key).is_ok()
-            && let Some(found) = self.load_unlocked(key)?
+            && let Some(found) = self.load_by_id(key)?
         {
             return Ok(Some(found));
         }
-        let matched = self
-            .list_unlocked()
-            .into_iter()
-            .find(|r| r.name == key)
-            .map(|r| r.id);
-        match matched {
-            Some(id) => self.load_unlocked(&id),
-            None => Ok(None),
+
+        let (cached_id, mut scan_generation) = {
+            let index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+            (index.name_to_id.get(key).cloned(), index.generation)
+        };
+        if let Some(id) = cached_id {
+            if let Some(record) = self.read_metadata_by_id(&id)?
+                && record.name == key
+                && let Some(audio) = self.load_audio_by_id(&id)?
+            {
+                return Ok(Some((record, audio)));
+            }
+            let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+            if index.name_to_id.get(key).is_some_and(|cur| cur == &id) {
+                index.name_to_id.remove(key);
+            }
+            scan_generation = index.generation;
         }
+
+        let Some((record, audio)) = self.find_by_name_on_disk(key)? else {
+            return Ok(None);
+        };
+        let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+        if index.generation == scan_generation {
+            index.name_to_id.insert(record.name.clone(), record.id.clone());
+        }
+        Ok(Some((record, audio)))
     }
 
-    fn load_unlocked(&self, id: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+    fn read_metadata_by_id(&self, id: &str) -> Result<Option<VoiceRecord>> {
         let meta_path = self.meta_path(id);
-        let wav_path = self.wav_path(id);
-        if !meta_path.is_file() || !wav_path.is_file() {
-            return Ok(None);
-        }
-        let meta_bytes = fs::read(&meta_path)
-            .map_err(|e| Error::from(format!("failed to read voice metadata: {e}")))?;
+        let meta_bytes = match fs::read(&meta_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::from(format!("failed to read voice metadata: {e}"))),
+        };
         let record: VoiceRecord = serde_json::from_slice(&meta_bytes)
             .map_err(|e| Error::from(format!("corrupt voice metadata: {e}")))?;
-        let wav_bytes = fs::read(&wav_path)
-            .map_err(|e| Error::from(format!("failed to read voice audio: {e}")))?;
+        if Self::validate_id(&record.id).is_err() || record.id != id {
+            return Err(Error::from("corrupt voice metadata: identifier mismatch"));
+        }
+        Ok(Some(record))
+    }
+
+    fn load_audio_by_id(&self, id: &str) -> Result<Option<PreparedAudioInput>> {
+        let wav_path = self.wav_path(id);
+        let wav_bytes = match fs::read(&wav_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::from(format!("failed to read voice audio: {e}"))),
+        };
         let decoded = tinymp4::decode_wav(&wav_bytes)
             .map_err(|e| Error::from(format!("corrupt stored voice WAV: {e}")))?;
         let channels = usize::from(decoded.channels);
@@ -211,13 +245,68 @@ impl VoiceStore {
         if samples_per_channel < 16 {
             return Err(Error::from("corrupt stored voice WAV: fewer than 16 samples"));
         }
-        let audio = PreparedAudioInput {
+        Ok(Some(PreparedAudioInput {
             sample_rate: decoded.sample_rate,
             channels: decoded.channels,
             samples_per_channel,
             planar: decoded.planar,
+        }))
+    }
+
+    fn load_by_id(&self, id: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+        let Some(record) = self.read_metadata_by_id(id)? else {
+            return Ok(None);
+        };
+        let Some(audio) = self.load_audio_by_id(id)? else {
+            return Ok(None);
         };
         Ok(Some((record, audio)))
+    }
+
+    fn find_by_name_on_disk(&self, name: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Ok(None);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(record) = Self::read_indexed_metadata(&path) else {
+                continue;
+            };
+            if record.name != name {
+                continue;
+            }
+            if let Some(audio) = self.load_audio_by_id(&record.id)? {
+                return Ok(Some((record, audio)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_id_by_name_on_disk(&self, name: &str) -> Option<String> {
+        let entries = fs::read_dir(&self.dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(record) = Self::read_indexed_metadata(&path)
+                && record.name == name
+            {
+                return Some(record.id);
+            }
+        }
+        None
+    }
+
+    fn read_indexed_metadata(path: &Path) -> Option<VoiceRecord> {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let record = serde_json::from_slice::<VoiceRecord>(&bytes).ok()?;
+        if Self::validate_id(&record.id).is_err()
+            || path.file_stem().and_then(|s| s.to_str()) != Some(record.id.as_str())
+        {
+            return None;
+        }
+        Some(record)
     }
 
     pub fn insert(
@@ -227,8 +316,8 @@ impl VoiceStore {
         audio: &PreparedAudioInput,
     ) -> Result<VoiceRecord> {
         Self::validate_name(&name)?;
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let existing = self.list_unlocked();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = self.list_on_disk();
         if existing.iter().any(|r| r.name == name) {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -286,6 +375,11 @@ impl VoiceStore {
             let _ = fs::remove_file(&wav_path);
             return Err(error);
         }
+        {
+            let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+            index.generation = index.generation.wrapping_add(1);
+            index.name_to_id.insert(record.name.clone(), record.id.clone());
+        }
         Ok(record)
     }
 
@@ -303,20 +397,38 @@ impl VoiceStore {
                 "invalid voice identifier",
             ));
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stale_cached_id: Option<String> = None;
         let target_id = if Self::validate_id(key).is_ok()
             && (self.meta_path(key).is_file() || self.wav_path(key).is_file())
         {
             key.to_owned()
         } else {
-            match self
-                .list_unlocked()
-                .into_iter()
-                .find(|r| r.name == key)
-                .map(|r| r.id)
-            {
+            let cached = {
+                let index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+                index.name_to_id.get(key).cloned()
+            };
+            let matched = cached.as_deref().and_then(|id| {
+                self.read_metadata_by_id(id)
+                    .ok()
+                    .flatten()
+                    .filter(|record| record.name == key)
+                    .map(|record| record.id)
+            });
+            if matched.is_none() {
+                stale_cached_id = cached;
+            }
+            match matched.or_else(|| self.find_id_by_name_on_disk(key)) {
                 Some(id) => id,
-                None => return Ok(None),
+                None => {
+                    if let Some(stale) = stale_cached_id {
+                        let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+                        if index.name_to_id.get(key).is_some_and(|cur| cur == &stale) {
+                            index.name_to_id.remove(key);
+                        }
+                    }
+                    return Ok(None);
+                }
             }
         };
         let meta_path = self.meta_path(&target_id);
@@ -326,25 +438,22 @@ impl VoiceStore {
         }
         let _ = fs::remove_file(&meta_path);
         let _ = fs::remove_file(&wav_path);
+        {
+            let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+            index.generation = index.generation.wrapping_add(1);
+            index.name_to_id.retain(|_, id| id != &target_id);
+        }
         Ok(Some(target_id))
     }
 
-    fn list_unlocked(&self) -> Vec<VoiceRecord> {
+    fn list_on_disk(&self) -> Vec<VoiceRecord> {
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return out;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(record) = serde_json::from_slice::<VoiceRecord>(&bytes) {
-                    if Self::validate_id(&record.id).is_ok() {
-                        out.push(record);
-                    }
-                }
+            if let Some(record) = Self::read_indexed_metadata(&entry.path()) {
+                out.push(record);
             }
         }
         out
@@ -3413,5 +3522,160 @@ mod tests {
         assert_eq!(del_json["id"], rec.id);
         assert_eq!(del_json["deleted"], true);
         minimal.shutdown();
+    }
+
+    #[test]
+    fn voice_store_name_cache_coherence_and_unlocked_resolve() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-voice-store-cache-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store_a = Arc::new(VoiceStore::new(dir.clone()).unwrap());
+        let store_b = Arc::new(VoiceStore::new(dir.clone()).unwrap());
+        let audio_v1 = PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: 32,
+            planar: vec![0.25; 32],
+        };
+        let audio_v2 = PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: 48,
+            planar: vec![0.5; 48],
+        };
+
+        // Insert through store_a populates store_a's name cache and is discovered by store_b.
+        let r1 = store_a.insert("narrator".into(), None, &audio_v1).unwrap();
+        assert_eq!(
+            store_a
+                .name_index
+                .lock()
+                .unwrap()
+                .name_to_id
+                .get("narrator")
+                .map(String::as_str),
+            Some(r1.id.as_str())
+        );
+        let (resolved_b, resolved_audio_b) = store_b.resolve("narrator").unwrap().unwrap();
+        assert_eq!(resolved_b.id, r1.id);
+        assert_eq!(resolved_audio_b.samples_per_channel, 32);
+        assert_eq!(
+            store_b
+                .name_index
+                .lock()
+                .unwrap()
+                .name_to_id
+                .get("narrator")
+                .map(String::as_str),
+            Some(r1.id.as_str())
+        );
+
+        // External delete + re-insert under the same name invalidates store_b's stale cache entry.
+        assert_eq!(
+            store_a.delete(&r1.id).unwrap().as_deref(),
+            Some(r1.id.as_str())
+        );
+        assert!(
+            !store_a
+                .name_index
+                .lock()
+                .unwrap()
+                .name_to_id
+                .contains_key("narrator"),
+            "delete by ID must evict the cached name mapping"
+        );
+        let r2 = store_a.insert("narrator".into(), None, &audio_v2).unwrap();
+        assert_ne!(r1.id, r2.id);
+        let (re_resolved_b, re_audio_b) = store_b.resolve("narrator").unwrap().unwrap();
+        assert_eq!(re_resolved_b.id, r2.id);
+        assert_eq!(re_audio_b.samples_per_channel, 48);
+        assert_eq!(
+            store_b
+                .name_index
+                .lock()
+                .unwrap()
+                .name_to_id
+                .get("narrator")
+                .map(String::as_str),
+            Some(r2.id.as_str())
+        );
+
+        // Holding write_lock must not block resolve() on another thread.
+        let write_guard = store_a.write_lock.lock().unwrap();
+        let store_reader = store_a.clone();
+        let handle = std::thread::spawn(move || store_reader.resolve("narrator"));
+        let (unlocked_rec, unlocked_audio) = handle.join().unwrap().unwrap().unwrap();
+        assert_eq!(unlocked_rec.id, r2.id);
+        assert_eq!(unlocked_audio.samples_per_channel, 48);
+        drop(write_guard);
+
+        // Concurrent resolve + delete/re-insert must never surface a racing NotFound as Err.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        let reader_store = store_a.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if reader_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let res = reader_store.resolve("narrator");
+                assert!(res.is_ok(), "racing resolve must not fail: {res:?}");
+            }
+        });
+        for _ in 0..20 {
+            let _ = store_a.delete("narrator").unwrap();
+            let _ = store_a.insert("narrator".into(), None, &audio_v1).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        // External delete clears store_b's stale cache entry on miss.
+        store_a.delete("narrator").unwrap();
+        assert!(store_b.resolve("narrator").unwrap().is_none());
+        assert!(
+            !store_b
+                .name_index
+                .lock()
+                .unwrap()
+                .name_to_id
+                .contains_key("narrator")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_start_rejects_unbound_streaming_audio_output_manifest() {
+        let (mut manifest, config) =
+            audio_speech_manifest_and_config(true, vec!["english"], false, false);
+        manifest.audio_output_graphs.clear();
+        let frontend = test_audio_frontend();
+        let err = match unsafe {
+            super::super::Server::start(
+                manifest,
+                config,
+                frontend,
+                None,
+                super::super::ServerConfig::default(),
+                None,
+            )
+        } {
+            Ok(_) => panic!("expected Server::start to reject unbound streaming AUDIO_PCM_F32"),
+            Err(err) => err,
+        };
+        assert!(err.drained);
+        assert!(
+            matches!(err.message, Error::Execution(ExecutionError::Manifest(_))),
+            "expected ExecutionError::Manifest, got {:?}",
+            err.message
+        );
+        let msg = err.message.to_string();
+        assert!(
+            msg.contains("AUDIO_PCM_F32 output") && msg.contains("is not bound in ExecutionManifest"),
+            "unexpected error message: {msg}"
+        );
     }
 }

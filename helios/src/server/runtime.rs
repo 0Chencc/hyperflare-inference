@@ -4587,6 +4587,7 @@ impl<'a> Worker<'a> {
                 if !matches!(record.status, 1 | 2) {
                     continue;
                 }
+                debug_assert!(slot < crate::execution::REQUEST_LANES);
                 active_audio_mask |= 1u64 << slot;
                 let count = record.validate_audio_output_samples(max_samples)?;
                 if count == 0 {
@@ -4625,8 +4626,9 @@ impl<'a> Worker<'a> {
                 }
                 pending_audio_chunks.push((slot, lane.request, row, count));
             }
+            debug_assert!(completion.records.len() <= crate::execution::REQUEST_LANES);
             for (slot, record) in completion.records.iter().enumerate() {
-                let is_active_audio = slot < 64 && (active_audio_mask & (1u64 << slot)) != 0;
+                let is_active_audio = (active_audio_mask & (1u64 << slot)) != 0;
                 if !is_active_audio && record.reserved != 0 {
                     return Err(Error::execution(
                         ExecutionError::Completion,

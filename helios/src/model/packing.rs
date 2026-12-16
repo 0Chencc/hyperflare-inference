@@ -425,6 +425,23 @@ impl Inputs {
         )
     }
 
+    fn media_encoder_graph_index(
+        &self,
+        kind: GraphKind,
+        token_capacity: Option<usize>,
+        missing_error: &'static str,
+    ) -> Result<usize> {
+        self.contract
+            .graphs
+            .iter()
+            .position(|g| {
+                g.as_ref().is_some_and(|g| {
+                    g.kind == kind && token_capacity.is_none_or(|tokens| g.tokens == tokens)
+                })
+            })
+            .ok_or_else(|| missing_error.into())
+    }
+
     fn pack_media_encoder_inputs(
         &mut self,
         graph_index: usize,
@@ -470,15 +487,11 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
-        let graph_index = self
-            .contract
-            .graphs
-            .iter()
-            .position(|g| {
-                g.as_ref()
-                    .is_some_and(|g| g.kind == GraphKind::Vision && g.tokens == token_capacity)
-            })
-            .ok_or("vision submission lacks a prepared packing plan")?;
+        let graph_index = self.media_encoder_graph_index(
+            GraphKind::Vision,
+            Some(token_capacity),
+            "vision submission lacks a prepared packing plan",
+        )?;
         let tensors = crate::frontend::images::packing::prepare(
             config,
             handle,
@@ -526,12 +539,11 @@ impl Inputs {
         audio_slot: usize,
         audio: &crate::model::PreparedAudioInput,
     ) -> Result<()> {
-        let graph_index = self
-            .contract
-            .graphs
-            .iter()
-            .position(|g| g.as_ref().is_some_and(|g| g.kind == GraphKind::AudioEncode))
-            .ok_or("audio_encode submission lacks a prepared packing plan")?;
+        let graph_index = self.media_encoder_graph_index(
+            GraphKind::AudioEncode,
+            None,
+            "audio_encode submission lacks a prepared packing plan",
+        )?;
         let cap = &config.contract.audio_input;
         if !cap.enabled()
             || audio.sample_rate != cap.sample_rate

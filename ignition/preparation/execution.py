@@ -892,7 +892,7 @@ class PreparedExecution(PreparedGraphBundle):
                     }
                 )}
 
-    def start_executor(self, *, peers=None):
+    def start_executor(self, *, peers=None, contract_json=None):
         """Synchronize preparation and consume the bundle into the native executor."""
         if self.persistent_workers:
             raise ValueError(
@@ -908,11 +908,13 @@ class PreparedExecution(PreparedGraphBundle):
             manifest = self.manifest()
             torch.cuda.synchronize(self.device)
             arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
+            if contract_json is not None:
+                arguments["contract_json"] = contract_json
             executor = flare_heliopause.GraphExecutor(self, manifest, **arguments)
             self._consumed = True
             return executor
 
-    def serve_rank(self, socket, *, rank, world):
+    def serve_rank(self, socket, *, rank, world, contract_json=None):
         """Hand a peer to Rust until every rank drains; Python does no step work."""
         if self.persistent_workers:
             raise ValueError(
@@ -928,4 +930,7 @@ class PreparedExecution(PreparedGraphBundle):
             manifest = self.manifest()
             torch.cuda.synchronize(self.device)
             self._consumed = True
-        flare_heliopause.serve_tensor_parallel_rank(self, manifest, socket.fileno(), rank, world)
+        arguments = {} if contract_json is None else {"contract_json": contract_json}
+        flare_heliopause.serve_tensor_parallel_rank(
+            self, manifest, socket.fileno(), rank, world, **arguments
+        )

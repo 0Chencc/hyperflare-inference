@@ -2276,4 +2276,44 @@ fn bind_audio_outputs_scopes_allows_audio_output_samples_strictly_to_ar_audio_gr
     assert!(!m.allows_audio_output_samples(2));
     assert!(!m.allows_audio_output_samples(3));
     assert!(!m.allows_audio_output_samples(99));
+
+    // Manifest validation rejects out-of-range, duplicate, diffusion, or unbound audio_output_graphs.
+    let mut base = manifest();
+    let mut oob = base.clone();
+    oob.audio_output_graphs = vec![99];
+    assert!(oob.validate().is_err());
+
+    let mut no_bindings = base.clone();
+    no_bindings.audio_output_graphs = vec![0];
+    assert!(no_bindings.validate().is_err());
+
+    let audio_buf = BufferDescriptor {
+        name: "audio_out".into(),
+        address: 0x900000,
+        nbytes: 4 * 16 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![4, 1, 16],
+        strides: vec![16, 16, 1],
+    };
+    base.buffers.push(audio_buf);
+    base.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "audio_out".into(),
+        rank_zero_only: true,
+    }];
+    let mut valid_audio = base.clone();
+    valid_audio.audio_output_graphs = vec![0];
+    valid_audio.validate().unwrap();
+
+    let mut dup = base.clone();
+    dup.audio_output_graphs = vec![0, 0];
+    assert!(dup.validate().is_err());
+
+    let mut diffusion = base;
+    diffusion.graphs[0].kind = GraphKind::DiffusionDecode;
+    diffusion.graphs[0].batch_capacity = 1;
+    diffusion.graphs[0].token_capacity = 1;
+    diffusion.buffers.last_mut().unwrap().shape = vec![1, 1, 16];
+    diffusion.buffers.last_mut().unwrap().nbytes = 16 * 4;
+    diffusion.audio_output_graphs = vec![0];
+    assert!(diffusion.validate().is_err());
 }

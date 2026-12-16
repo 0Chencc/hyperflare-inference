@@ -1238,6 +1238,34 @@ impl ExecutionManifest {
         Ok(())
     }
 
+    fn validate_audio_output_graphs(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for &graph_index in &self.audio_output_graphs {
+            let graph = self.graphs.get(graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("audio output references unknown graph index {graph_index}"),
+                )
+            })?;
+            if !seen.insert(graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("duplicate audio output graph {}", graph.name),
+                ));
+            }
+            if graph.kind.is_diffusion() || graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "audio output graph {} must be non-diffusion with at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -1630,6 +1658,7 @@ impl ExecutionManifest {
             ));
         }
         self.validate_video_outputs()?;
+        self.validate_audio_output_graphs()?;
         if self.max_output_readback_bytes(true)? > isize::MAX as usize {
             return Err(Error::execution(
                 ExecutionError::Manifest,

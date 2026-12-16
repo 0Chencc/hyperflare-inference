@@ -678,6 +678,18 @@ impl Server {
                 .into());
             }
         }
+        for variant in &capabilities.audio_outputs {
+            if variant.streaming && !manifest.allows_audio_output_samples(variant.graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "AUDIO_PCM_F32 output {:?} in graph {} is not bound in ExecutionManifest",
+                        variant.buffer, variant.graph_name
+                    ),
+                )
+                .into());
+            }
+        }
         let run = run_id();
         let video_store = if capabilities.serves_video() {
             let dir = config.video_dir.clone().unwrap_or_else(|| {
