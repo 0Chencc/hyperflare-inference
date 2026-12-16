@@ -75,8 +75,6 @@ fn main() {
             .field_attribute(".flare.runtime.AudioInputCapacity.max_samples", "#[serde(default)]")
             .field_attribute(".flare.runtime.AudioInputCapacity.supports_ref_text", "#[serde(default)]")
             .field_attribute(".flare.runtime.FrontendContract.speech", "#[serde(default)]")
-            .field_attribute(".flare.runtime.SpeechFrontend.voices", "#[serde(default)]")
-            .field_attribute(".flare.runtime.SpeechFrontend.default_voice", "#[serde(default)]")
             .field_attribute(".flare.runtime.SpeechFrontend.languages", "#[serde(default)]")
             .field_attribute(".flare.runtime.SpeechFrontend.default_language", "#[serde(default)]")
             .field_attribute(".flare.runtime.SpeechFrontend.supports_instructions", "#[serde(default)]")

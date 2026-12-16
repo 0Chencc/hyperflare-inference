@@ -160,7 +160,7 @@ impl Inputs {
                                             PackedToken => false,
                                         })
                             }
-                            VoiceIndex | LanguageIndex => {
+                            LanguageIndex => {
                                 matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow)
                             }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
@@ -891,12 +891,6 @@ impl Inputs {
                     Constant => values.resize(input.width, 0),
                     RequestSlot => values.push(slot as i64),
                     RequestGeneration => values.push(lane.request.generation as i64),
-                    VoiceIndex => values.push(
-                        admission
-                            .data
-                            .voice_index
-                            .map_or(binding.padding, i64::from),
-                    ),
                     LanguageIndex => values.push(
                         admission
                             .data

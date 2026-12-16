@@ -146,9 +146,43 @@ impl VoiceStore {
         out
     }
 
+    #[cfg(test)]
     pub fn get(&self, id: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
         Self::validate_id(id)?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_unlocked(id)
+    }
+
+    /// Resolve a stored reference voice by its generated ID (`voice_...`) or user-chosen name.
+    pub fn resolve(&self, id_or_name: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+        let key = id_or_name.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        if key.contains('/') || key.contains('\\') || key.contains("..") {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "invalid voice identifier",
+            ));
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::validate_id(key).is_ok()
+            && let Some(found) = self.load_unlocked(key)?
+        {
+            return Ok(Some(found));
+        }
+        let matched = self
+            .list_unlocked()
+            .into_iter()
+            .find(|r| r.name == key)
+            .map(|r| r.id);
+        match matched {
+            Some(id) => self.load_unlocked(&id),
+            None => Ok(None),
+        }
+    }
+
+    fn load_unlocked(&self, id: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
         let meta_path = self.meta_path(id);
         let wav_path = self.wav_path(id);
         if !meta_path.is_file() || !wav_path.is_file() {
@@ -190,6 +224,12 @@ impl VoiceStore {
     ) -> Result<VoiceRecord> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let existing = self.list_unlocked();
+        if existing.iter().any(|r| r.name == name) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("a voice named {name:?} already exists"),
+            ));
+        }
         if existing.len() >= self.max_voices {
             return Err(Error::admission(
                 AdmissionError::Capacity,
@@ -244,11 +284,33 @@ impl VoiceStore {
         Ok(record)
     }
 
-    pub fn delete(&self, id: &str) -> Result<bool> {
-        Self::validate_id(id)?;
+    pub fn delete(&self, id_or_name: &str) -> Result<bool> {
+        if id_or_name.is_empty()
+            || id_or_name.contains('/')
+            || id_or_name.contains('\\')
+            || id_or_name.contains("..")
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "invalid voice identifier",
+            ));
+        }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let meta_path = self.meta_path(id);
-        let wav_path = self.wav_path(id);
+        let target_id = if Self::validate_id(id_or_name).is_ok() {
+            id_or_name.to_owned()
+        } else {
+            match self
+                .list_unlocked()
+                .into_iter()
+                .find(|r| r.name == id_or_name)
+                .map(|r| r.id)
+            {
+                Some(id) => id,
+                None => return Ok(false),
+            }
+        };
+        let meta_path = self.meta_path(&target_id);
+        let wav_path = self.wav_path(&target_id);
         if !meta_path.is_file() && !wav_path.is_file() {
             return Ok(false);
         }
@@ -537,7 +599,7 @@ async fn resolve_stored_voice(
     let id_owned = id.to_owned();
     let label = not_found_prefix.to_owned();
     tokio::task::spawn_blocking(move || {
-        let Some((record, raw_audio)) = store.get(&id_owned)? else {
+        let Some((record, raw_audio)) = store.resolve(&id_owned)? else {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!("{label} {id_owned:?} not found"),
@@ -596,13 +658,13 @@ pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response
         None => Vec::new(),
     };
     let body = json!({
-        "voices": speech.map(|s| s.voices.clone()).unwrap_or_default(),
-        "default_voice": speech.map(|s| s.default_voice.clone()).unwrap_or_default(),
+        "object": "list",
+        "voices": uploaded,
         "languages": speech.map(|s| s.languages.clone()).unwrap_or_default(),
         "default_language": speech.map(|s| s.default_language.clone()).unwrap_or_default(),
         "supports_instructions": speech.is_some_and(|s| s.supports_instructions),
+        "supports_ref_text": speech.is_some_and(|s| s.supports_ref_text),
         "voice_cloning": speech.is_some_and(|s| s.voice_cloning),
-        "uploaded_voices": uploaded,
     });
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -682,11 +744,11 @@ pub(super) async fn create_voice(
                     ));
                 }
             },
-            "audio_sample" => {
+            "audio_sample" | "audio" => {
                 if audio_bytes.is_some() {
                     return error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        "only one audio_sample field is supported",
+                        "only one audio sample field is supported",
                     ));
                 }
                 audio_bytes = Some(bytes.to_vec());
@@ -875,8 +937,8 @@ async fn handle_speech(
         ));
     }
 
-    // Resolve voice (preset or uploaded custom voice) and inline ref_audio.
-    let mut voice_index: Option<i32> = None;
+    // Resolve reference audio from inline `ref_audio` or a registered voice in `voice_store`.
+    let voice_cloning = speech.is_some_and(|s| s.voice_cloning);
     let mut audio_reference: Option<PreparedAudioInput> = None;
     let mut resolved_ref_text: Option<String> = req
         .ref_text
@@ -901,68 +963,30 @@ async fn handle_speech(
         audio_reference = Some(prepared);
     }
 
-    match req.voice {
-        Some(VoiceSelector::Object { id }) => {
-            if audio_reference.is_some() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "cannot specify both a custom voice id and inline ref_audio",
-                ));
-            }
-            let (record, audio) =
-                resolve_stored_voice(&state, speech, &id, "custom voice").await?;
-            audio_reference = Some(audio);
-            if resolved_ref_text.is_none() {
-                resolved_ref_text = record.ref_text;
-            }
+    let requested_voice = match req.voice {
+        Some(VoiceSelector::Object { id }) => Some((id, "custom voice")),
+        Some(VoiceSelector::Name(name)) if !name.trim().is_empty() => Some((name, "voice")),
+        _ => None,
+    };
+    if let Some((voice_key, label)) = requested_voice {
+        if audio_reference.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "cannot specify both a registered voice and inline ref_audio",
+            ));
         }
-        Some(VoiceSelector::Name(name)) => {
-            if let Some(idx) = speech.and_then(|s| s.voices.iter().position(|v| v == &name)) {
-                if audio_reference.is_some() {
-                    return Err(Error::admission(
-                        AdmissionError::Invalid,
-                        "cannot specify both a preset voice and inline ref_audio",
-                    ));
-                }
-                voice_index = Some(idx as i32);
-            } else if name.starts_with("voice_") {
-                if audio_reference.is_some() {
-                    return Err(Error::admission(
-                        AdmissionError::Invalid,
-                        "cannot specify both a custom voice id and inline ref_audio",
-                    ));
-                }
-                let (record, audio) =
-                    resolve_stored_voice(&state, speech, &name, "voice").await?;
-                audio_reference = Some(audio);
-                if resolved_ref_text.is_none() {
-                    resolved_ref_text = record.ref_text;
-                }
-            } else if speech.is_none_or(|s| s.voices.is_empty()) {
-                return Err(Error::admission(
-                    AdmissionError::Feature,
-                    format!("preset voice {name:?} is not supported by this model core"),
-                ));
-            } else {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    format!("unknown voice {name:?}"),
-                ));
-            }
+        let (record, audio) = resolve_stored_voice(&state, speech, &voice_key, label).await?;
+        audio_reference = Some(audio);
+        if resolved_ref_text.is_none() {
+            resolved_ref_text = record.ref_text;
         }
-        None => {
-            if audio_reference.is_none() {
-                if let Some(s) = speech {
-                    if !s.default_voice.is_empty() {
-                        voice_index = s
-                            .voices
-                            .iter()
-                            .position(|v| v == &s.default_voice)
-                            .map(|i| i as i32);
-                    }
-                }
-            }
-        }
+    }
+
+    if voice_cloning && audio_reference.is_none() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "reference audio is required: pass ref_audio or a registered voice",
+        ));
     }
 
     if resolved_ref_text.is_some() && !speech.is_some_and(|s| s.supports_ref_text) {
@@ -1101,7 +1125,6 @@ async fn handle_speech(
         tokens,
         message_boundaries: Vec::new(),
         data: PromptData {
-            voice_index,
             language_index,
             audio_reference,
             ..PromptData::default()
@@ -1945,7 +1968,6 @@ mod tests {
 
     fn audio_speech_manifest_and_config(
         voice_cloning: bool,
-        voices: Vec<&str>,
         languages: Vec<&str>,
         supports_instructions: bool,
         supports_ref_text: bool,
@@ -1988,16 +2010,11 @@ mod tests {
         cfg.contract.frontend.position_dimensions = 0;
         cfg.contract.frontend.assistant_marker = String::new();
         cfg.contract.frontend.speech = Some(SpeechFrontendContract {
-            voices: voices.into_iter().map(str::to_owned).collect(),
-            default_voice: String::new(),
             languages: languages.into_iter().map(str::to_owned).collect(),
             default_language: String::new(),
             supports_instructions,
         });
         if let Some(speech) = cfg.contract.frontend.speech.as_mut() {
-            if let Some(first) = speech.voices.first() {
-                speech.default_voice = first.clone();
-            }
             if let Some(first) = speech.languages.first() {
                 speech.default_language = first.clone();
             }
@@ -2042,13 +2059,6 @@ mod tests {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
             if g.kind == GraphOperation::Prefill {
-                g.inputs.push(crate::model::testing::binding(
-                    "voice_indices",
-                    ValueSource::VoiceIndex,
-                    InputIndexing::SubmissionRow,
-                    0,
-                    -1,
-                ));
                 g.inputs.push(crate::model::testing::binding(
                     "language_indices",
                     ValueSource::LanguageIndex,
@@ -2341,7 +2351,6 @@ mod tests {
     impl AudioTestServer {
         async fn start(
             voice_cloning: bool,
-            voices: Vec<&str>,
             languages: Vec<&str>,
             supports_instructions: bool,
             supports_ref_text: bool,
@@ -2351,7 +2360,6 @@ mod tests {
         ) -> Self {
             let (manifest, config) = audio_speech_manifest_and_config(
                 voice_cloning,
-                voices,
                 languages,
                 supports_instructions,
                 supports_ref_text,
@@ -2463,7 +2471,6 @@ mod tests {
     async fn audio_voices_http_lifecycle_multipart_validation_and_models_discovery() {
         let srv = AudioTestServer::start(
             true,
-            vec!["alice", "bob"],
             vec!["en", "es"],
             true,
             true,
@@ -2488,14 +2495,14 @@ mod tests {
         assert!(endpoints.iter().any(|e| e == "/v1/audio/speech"));
         assert!(endpoints.iter().any(|e| e == "/v1/audio/voices"));
 
-        // GET /v1/audio/voices lists presets and empty uploaded_voices.
+        // GET /v1/audio/voices returns registered reference voices (initially empty) and languages.
         let (st, _, b) = http_call(srv.addr, "GET", "/v1/audio/voices", &[], &[]).await;
         assert_eq!(st, 200);
         let list: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(list["voices"], json!(["alice", "bob"]));
+        assert_eq!(list["voices"].as_array().unwrap().len(), 0);
         assert_eq!(list["languages"], json!(["en", "es"]));
         assert_eq!(list["voice_cloning"], true);
-        assert_eq!(list["uploaded_voices"].as_array().unwrap().len(), 0);
+        assert_eq!(list["supports_ref_text"], true);
 
         // POST /v1/audio/voices with 16 kHz stereo WAV resamples to 24 kHz mono and accepts OpenAI type/consent.
         let wav_16k_stereo = make_wav(16_000, 2, 64, 0.5);
@@ -2525,6 +2532,17 @@ mod tests {
         assert_eq!(rec.sample_rate, 24_000);
         assert_eq!(rec.channels, 1);
         assert_eq!(rec.ref_text.as_deref(), Some("reference transcript"));
+
+        // Duplicate name is rejected with 400.
+        let (st, _, _) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/voices",
+            &[("Content-Type", &ct)],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 400);
 
         // Reject unknown multipart field, malformed multipart, missing name, oversized WAV, and body > max_body_bytes.
         let bad_unknown = build_multipart(
@@ -2573,7 +2591,7 @@ mod tests {
         .await;
         assert_eq!(st, 400);
 
-        // DELETE /v1/audio/voices/{id} deletes once, then returns 404; invalid ID returns 400.
+        // DELETE /v1/audio/voices/{id} deletes once, then returns 404; path traversal returns 400.
         let (st, _, b) =
             http_call(srv.addr, "DELETE", &format!("/v1/audio/voices/{}", rec.id), &[], &[]).await;
         assert_eq!(st, 200);
@@ -2583,7 +2601,7 @@ mod tests {
             http_call(srv.addr, "DELETE", &format!("/v1/audio/voices/{}", rec.id), &[], &[]).await;
         assert_eq!(st, 404);
         let (st, _, _) =
-            http_call(srv.addr, "DELETE", "/v1/audio/voices/not_a_voice_id", &[], &[]).await;
+            http_call(srv.addr, "DELETE", "/v1/audio/voices/..bad", &[], &[]).await;
         assert_eq!(st, 400);
 
         srv.shutdown();
@@ -2593,7 +2611,6 @@ mod tests {
     async fn audio_speech_http_wav_pcm_flac_chunked_sse_and_permit_retention() {
         let srv = AudioTestServer::start(
             true,
-            vec!["alice", "bob"],
             vec!["en", "es"],
             true,
             true,
@@ -2602,8 +2619,10 @@ mod tests {
             2,
         )
         .await;
+        let wav_b64 =
+            base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
 
-        // Buffered WAV, PCM, FLAC.
+        // Buffered WAV, PCM, FLAC via inline ref_audio.
         for (fmt, expected_ct) in [
             ("wav", "audio/wav"),
             ("pcm", "audio/pcm"),
@@ -2612,7 +2631,7 @@ mod tests {
             let body = serde_json::to_vec(&json!({
                 "model": "tts-alias",
                 "input": "hello",
-                "voice": "alice",
+                "ref_audio": wav_b64,
                 "language": "en",
                 "response_format": fmt
             }))
@@ -2656,7 +2675,7 @@ mod tests {
         let stream_body = serde_json::to_vec(&json!({
             "model": "tts-alias",
             "input": "stream me",
-            "voice": "alice",
+            "ref_audio": wav_b64,
             "response_format": "flac",
             "stream": true,
             "stream_format": "audio"
@@ -2697,7 +2716,7 @@ mod tests {
         let sse_body = serde_json::to_vec(&json!({
             "model": "tts-alias",
             "input": "sse audio",
-            "voice": "bob",
+            "ref_audio": wav_b64,
             "response_format": "pcm",
             "stream_format": "sse"
         }))
@@ -2727,7 +2746,6 @@ mod tests {
     async fn audio_speech_zero_shot_cloning_audio_encode_and_cross_model_voice_safety() {
         let srv = AudioTestServer::start(
             true,
-            vec!["alice"],
             vec!["en"],
             true,
             true,
@@ -2744,7 +2762,7 @@ mod tests {
             boundary,
             &[
                 ("name", None, b"speaker_one"),
-                ("audio_sample", Some("ref.wav"), &wav_24k),
+                ("audio", Some("ref.wav"), &wav_24k),
             ],
         );
         let ct = format!("multipart/form-data; boundary={boundary}");
@@ -2803,6 +2821,24 @@ mod tests {
                 0
             );
         }
+
+        // Synthesize by user-chosen name ("speaker_one") directly.
+        let by_name = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "clone by name",
+            "voice": "speaker_one",
+            "response_format": "pcm"
+        }))
+        .unwrap();
+        let (st, _, _) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &by_name,
+        )
+        .await;
+        assert_eq!(st, 200);
 
         // Simulate a stored voice written by a different model (16 kHz stereo) directly in VoiceStore:
         // handle_speech must resample it cleanly and succeed with 200.
@@ -2875,7 +2911,7 @@ mod tests {
         let ok_body = serde_json::to_vec(&json!({
             "model": "tts-alias",
             "input": "still healthy",
-            "voice": "alice",
+            "voice": "speaker_one",
             "response_format": "pcm"
         }))
         .unwrap();
@@ -2893,10 +2929,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_speech_isolates_prefix_cache_across_voice_language_and_ref_audio() {
+    async fn audio_speech_isolates_prefix_cache_across_language_and_ref_audio() {
         let srv = AudioTestServer::start(
             true,
-            vec!["alice", "bob"],
             vec!["en", "es"],
             false,
             false,
@@ -2908,6 +2943,8 @@ mod tests {
 
         // Prompt length > page_tokens (16 in testing::config) so prefix checkpoints publish.
         let shared_text = "abcdefghijklmnopqrstuvwx";
+        let wav_a = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.25));
+        let wav_b = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.85));
 
         let call_and_count_prefills = |payload: serde_json::Value| {
             let addr = srv.addr;
@@ -2943,62 +2980,45 @@ mod tests {
             }
         };
 
-        // 1. Cold alice/en runs full prefill (24 tokens), 0 restores.
+        // 1. Cold wav_a/en runs full prefill (24 tokens), 0 restores.
         let (pt1, r1) = call_and_count_prefills(json!({
-            "input": shared_text, "voice": "alice", "language": "en", "response_format": "pcm"
+            "input": shared_text, "ref_audio": wav_a, "language": "en", "response_format": "pcm"
         }))
         .await;
         assert_eq!(pt1, 24);
         assert_eq!(r1, 0);
 
-        // 2. Same alice/en hits the prefix cache (restores >= 1, fewer prefill tokens).
+        // 2. Same wav_a/en hits the prefix cache (restores >= 1, fewer prefill tokens).
         let (pt2, r2) = call_and_count_prefills(json!({
-            "input": shared_text, "voice": "alice", "language": "en", "response_format": "pcm"
+            "input": shared_text, "ref_audio": wav_a, "language": "en", "response_format": "pcm"
         }))
         .await;
-        assert!(r2 >= 1 && pt2 < pt1, "expected prefix hit for same voice/language: pt2={pt2} r2={r2}");
+        assert!(r2 >= 1 && pt2 < pt1, "expected prefix hit for same ref_audio/language: pt2={pt2} r2={r2}");
 
-        // 3. Different voice (bob/en) MUST NOT reuse alice's KV cache.
+        // 3. Different language (wav_a/es) MUST NOT reuse wav_a/en's KV cache.
         let (pt3, r3) = call_and_count_prefills(json!({
-            "input": shared_text, "voice": "bob", "language": "en", "response_format": "pcm"
+            "input": shared_text, "ref_audio": wav_a, "language": "es", "response_format": "pcm"
         }))
         .await;
         assert_eq!(pt3, 24);
         assert_eq!(r3, 0);
 
-        // 4. Different language (alice/es) MUST NOT reuse alice/en's KV cache.
+        // 4. Different inline ref_audio waveform (wav_b/en) MUST NOT share KV cache.
         let (pt4, r4) = call_and_count_prefills(json!({
-            "input": shared_text, "voice": "alice", "language": "es", "response_format": "pcm"
+            "input": shared_text, "ref_audio": wav_b, "language": "en", "response_format": "pcm"
         }))
         .await;
         assert_eq!(pt4, 24);
         assert_eq!(r4, 0);
-
-        // 5. Two different inline ref_audio waveforms with identical text MUST NOT share KV cache.
-        let wav_a = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.25));
-        let wav_b = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.85));
-        let (pt5, r5) = call_and_count_prefills(json!({
-            "input": shared_text, "ref_audio": wav_a, "response_format": "pcm"
-        }))
-        .await;
-        assert_eq!(pt5, 24);
-        assert_eq!(r5, 0);
-        let (pt6, r6) = call_and_count_prefills(json!({
-            "input": shared_text, "ref_audio": wav_b, "response_format": "pcm"
-        }))
-        .await;
-        assert_eq!(pt6, 24);
-        assert_eq!(r6, 0);
 
         srv.shutdown();
     }
 
     #[tokio::test]
     async fn audio_speech_rejections_clamping_backpressure_and_stream_error_abort() {
-        // Server with empty preset voice and language tables to verify unsupported voice/language rejection.
+        // Server with empty language table and reference-audio cloning enabled.
         let minimal = AudioTestServer::start(
             true,
-            vec![],
             vec![],
             false,
             false,
@@ -3011,15 +3031,16 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.4));
 
         for bad_payload in [
-            json!({ "input": "hi", "response_format": "mp3" }),
-            json!({ "model": "wrong", "input": "hi" }),
-            json!({ "input": "   " }),
-            json!({ "input": "hi", "max_tokens": 0 }),
-            json!({ "input": "hi", "voice": "bogus_preset" }),
-            json!({ "input": "hi", "language": "klingon" }),
-            json!({ "input": "hi", "instructions": "whisper" }),
-            json!({ "input": "hi", "speed": 1.5 }),
-            json!({ "input": "hi", "ref_text": "unsupported" }),
+            json!({ "input": "hi" }), // missing ref_audio / voice on voice-cloning core
+            json!({ "input": "hi", "ref_audio": wav_b64, "response_format": "mp3" }),
+            json!({ "model": "wrong", "input": "hi", "ref_audio": wav_b64 }),
+            json!({ "input": "   ", "ref_audio": wav_b64 }),
+            json!({ "input": "hi", "ref_audio": wav_b64, "max_tokens": 0 }),
+            json!({ "input": "hi", "voice": "unknown_voice" }),
+            json!({ "input": "hi", "ref_audio": wav_b64, "language": "klingon" }),
+            json!({ "input": "hi", "ref_audio": wav_b64, "instructions": "whisper" }),
+            json!({ "input": "hi", "ref_audio": wav_b64, "speed": 1.5 }),
+            json!({ "input": "hi", "ref_audio": wav_b64, "ref_text": "unsupported" }),
         ] {
             let body = serde_json::to_vec(&bad_payload).unwrap();
             let (st, _, _) = http_call(
@@ -3085,6 +3106,7 @@ mod tests {
         minimal.mock_cfg.lock().unwrap().fail_on_decode_step = Some(2);
         let fail_stream_body = serde_json::to_vec(&json!({
             "input": "fail midstream",
+            "ref_audio": wav_b64,
             "response_format": "pcm",
             "stream": true,
             "stream_format": "audio"
@@ -3103,20 +3125,29 @@ mod tests {
             decode_chunked_body(&raw_aborted).is_err(),
             "raw audio stream error must abort chunked transfer instead of ending cleanly"
         );
-        minimal.shutdown();
 
-        // Preset voice combined with inline ref_audio must be rejected with 400.
-        let preset_srv =
-            AudioTestServer::start(true, vec!["alice"], vec!["en"], false, false, 64, 1024 * 1024, 4)
-                .await;
+        // Registered voice combined with inline ref_audio must be rejected with 400.
+        let store = minimal.state.voice_store.as_ref().unwrap();
+        let rec = store
+            .insert(
+                "combo_voice".into(),
+                None,
+                &PreparedAudioInput {
+                    sample_rate: 24_000,
+                    channels: 1,
+                    samples_per_channel: 64,
+                    planar: vec![0.3; 64],
+                },
+            )
+            .unwrap();
         let combo_body = serde_json::to_vec(&json!({
             "input": "combo",
-            "voice": "alice",
+            "voice": rec.name,
             "ref_audio": wav_b64
         }))
         .unwrap();
         let (st, _, _) = http_call(
-            preset_srv.addr,
+            minimal.addr,
             "POST",
             "/v1/audio/speech",
             &[("Content-Type", "application/json")],
@@ -3124,6 +3155,6 @@ mod tests {
         )
         .await;
         assert_eq!(st, 400);
-        preset_srv.shutdown();
+        minimal.shutdown();
     }
 }

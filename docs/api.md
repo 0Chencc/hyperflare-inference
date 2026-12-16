@@ -892,29 +892,30 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `X-Audio-Sample-Rate` and `X-Audio-Channels` headers. Setting `stream: true`
   with `stream_format: "audio"` (default) streams chunked binary audio; setting
   `stream_format: "sse"` streams `speech.audio.delta` (base64 audio chunks)
-  followed by `speech.audio.done` (with token usage) or `error`. Preset `voice`
-  names and `language` values are validated against `FrontendContract.speech`
-  (rejected with HTTP 400 when unknown or when the core declares no preset
-  table); custom voice IDs (`"voice_..."` or `{"id": "voice_..."}`) and inline
-  base64/data-URI `ref_audio` require `voice_cloning` (`AUDIO_ENCODE` +
-  `AudioInputCapacity`), are resampled and length-checked against
-  `audio_input`, and cannot be combined with each other or with a preset voice.
+  followed by `speech.audio.done` (with token usage) or `error`. `language`
+  values are validated against `FrontendContract.speech.languages` (rejected
+  with HTTP 400 when unknown). Voice conditioning uses reference audio via
+  `AUDIO_ENCODE` and `AudioInputCapacity`: callers pass either inline
+  base64/data-URI `ref_audio` or a registered `voice` (by generated ID or
+  user-chosen name, or `{"id": "..."}`) stored under `--audio-voices-dir`; the
+  two cannot be combined, and `AUDIO_ENCODE`-enabled cores require one of them.
   `instructions`, `ref_text`, and non-unit `speed` (when the core declares no
   `"speed"` core parameter) return HTTP 400 when unsupported. Sampling
   parameters are clamped to core-declared ranges; `max_tokens: 0` is rejected.
-  Prefix-cache keys isolate requests by `voice_index`, `language_index`, and a
-  SHA-256 digest of the prepared `audio_reference` PCM.
+  Prefix-cache keys isolate requests by `language_index` and a SHA-256 digest
+  of the prepared `audio_reference` PCM.
 - **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
-  `DELETE /v1/audio/voices/{id}`.** `GET` returns preset `voices`,
-  `default_voice`, `languages`, `default_language`, `supports_instructions`,
-  `voice_cloning`, and stored `uploaded_voices`. `POST` accepts
-  `multipart/form-data` with required `name` and `audio_sample` (WAV), optional
-  `ref_text` (when `audio_input.supports_ref_text` is true), and optional UTF-8
-  `type`/`consent` fields, rejecting unknown multipart fields and oversized
-  bodies. Uploaded references are resampled to the core's `audio_input` geometry
-  and stored under `--audio-voices-dir` (`[paths].audio_voices_dir`, default
-  `~/.cache/flare/voices`) as `<id>.json` and `<id>.wav` (bounded by 256 voices
-  and 1 GiB aggregate WAV bytes). `DELETE` removes both files and returns
+  `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
+  (stored under `--audio-voices-dir`), `languages`, `default_language`,
+  `supports_instructions`, `supports_ref_text`, and `voice_cloning`. `POST`
+  accepts `multipart/form-data` with required unique `name` and `audio` (or
+  `audio_sample`) WAV, optional `ref_text` (when `audio_input.supports_ref_text`
+  is true), and optional UTF-8 `type`/`consent` fields, rejecting unknown
+  multipart fields and oversized bodies. Uploaded references are resampled to
+  the core's `audio_input` geometry and stored under `--audio-voices-dir`
+  (`[paths].audio_voices_dir`, default `~/.cache/flare/voices`) as `<id>.json`
+  and `<id>.wav` (bounded by 256 voices and 1 GiB aggregate WAV bytes). `DELETE`
+  accepts a voice ID or name, removes both files, and returns
   `{"id": "...", "object": "audio.voice.deleted", "deleted": true}` or HTTP 404.
 
 ## Clients and tests

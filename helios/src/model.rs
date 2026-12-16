@@ -318,7 +318,6 @@ pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
-    pub voice_index: Option<i32>,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
 }
@@ -561,22 +560,6 @@ pub fn validate_continuation_prompt_data(
                 .is_none_or(|expected| expected != audio.planar.len())
         {
             return Err("prompt reference audio violates prepared audio_input geometry".into());
-        }
-    }
-    if let Some(voice_index) = data.voice_index {
-        let speech = config.contract.frontend.speech.as_ref();
-        let binds_voice = config.contract.graphs.iter().any(|g| {
-            g.inputs
-                .iter()
-                .any(|i| i.source == contract::ValueSource::VoiceIndex)
-        });
-        let valid = voice_index >= 0
-            && match speech.filter(|s| !s.voices.is_empty()) {
-                Some(s) => (voice_index as usize) < s.voices.len(),
-                None => binds_voice,
-            };
-        if !valid {
-            return Err("prompt voice_index violates prepared speech contract".into());
         }
     }
     if let Some(language_index) = data.language_index {

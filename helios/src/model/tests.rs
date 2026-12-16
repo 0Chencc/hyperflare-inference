@@ -3330,8 +3330,6 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
         supports_ref_text: true,
     };
     cfg.contract.frontend.speech = Some(SpeechFrontendContract {
-        voices: vec!["alice".into(), "bob".into()],
-        default_voice: "alice".into(),
         languages: vec!["en".into(), "es".into()],
         default_language: "en".into(),
         supports_instructions: true,
@@ -3605,12 +3603,11 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
         "unexpected error: {err}"
     );
 
-    // validate_prompt_data rejects invalid audio_reference, voice_index, and language_index.
+    // validate_prompt_data rejects invalid audio_reference and language_index.
     let valid_positions: Vec<[i64; 3]> = (0..4).map(|i| [i; 3]).collect();
     let valid_tokens = vec![1, 2, 3, 4];
     let ok_data = PromptData {
         positions: valid_positions.clone(),
-        voice_index: Some(1),
         language_index: Some(0),
         audio_reference: Some(audio.clone()),
         ..Default::default()
@@ -3625,10 +3622,6 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
     bad_len.audio_reference.as_mut().unwrap().samples_per_channel = 129;
     bad_len.audio_reference.as_mut().unwrap().planar = vec![0.0; 129];
     assert!(validate_prompt_data(&cfg, &valid_tokens, &bad_len).is_err());
-
-    let mut bad_voice = ok_data.clone();
-    bad_voice.voice_index = Some(2);
-    assert!(validate_prompt_data(&cfg, &valid_tokens, &bad_voice).is_err());
 
     let mut bad_lang = ok_data.clone();
     bad_lang.language_index = Some(-1);

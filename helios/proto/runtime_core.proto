@@ -412,16 +412,14 @@ enum ValueSource {
   IMAGE_HEIGHT = 47;
   // Target output video frame count.
   VIDEO_FRAMES = 48;
-  // Selected voice index into SpeechFrontend.voices.
-  VOICE_INDEX = 49;
   // Selected language index into SpeechFrontend.languages.
-  LANGUAGE_INDEX = 50;
+  LANGUAGE_INDEX = 49;
   // Reference audio PCM tensor [1, C, S_max] for AUDIO_ENCODE.
-  AUDIO_TENSOR = 51;
+  AUDIO_TENSOR = 50;
   // Reference audio feature slot index written by AUDIO_ENCODE and consumed by PREFILL.
-  AUDIO_FEATURE_SLOT = 52;
+  AUDIO_FEATURE_SLOT = 51;
   // Valid sample count per channel in AUDIO_TENSOR.
-  AUDIO_LENGTH = 53;
+  AUDIO_LENGTH = 52;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -610,11 +608,9 @@ message FrontendContract {
   SpeechFrontend speech = 11;
 }
 message SpeechFrontend {
-  repeated string voices = 1;
-  string default_voice = 2;
-  repeated string languages = 3;
-  string default_language = 4;
-  bool supports_instructions = 5;
+  repeated string languages = 1;
+  string default_language = 2;
+  bool supports_instructions = 3;
 }
 message Cluster {
   uint32 world = 1;

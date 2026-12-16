@@ -200,14 +200,14 @@ each lane's emitted sample count per step (`0..=S`) into `CompletionRecord` word
 7 (`reserved`). Helios validates `0 <= output_samples <= S` on every completed
 step and streams non-empty chunks directly to `/v1/audio/speech` (`wav`, `pcm`,
 and RFC 9639 verbatim `flac` in one-shot, chunked binary, or SSE mode).
-`FrontendContract.speech` (`SpeechFrontend`) declares preset `voices`,
-`default_voice`, `languages`, `default_language`, and `supports_instructions`;
-autoregressive graphs may bind `VOICE_INDEX` (`49`) and `LANGUAGE_INDEX` (`50`).
-Zero-shot voice cloning declares `ModelContract.audio_input`
-(`AudioInputCapacity`) and an exclusive `AUDIO_ENCODE` (`18`) graph binding
-`AUDIO_TENSOR` (`51`), `AUDIO_LENGTH` (`53`), and `AUDIO_FEATURE_SLOT` (`52`),
-which `PREFILL` reads via `AUDIO_FEATURE_SLOT` (`52`). Uploaded reference voices
-are managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
+`FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
+`default_language`, and `supports_instructions`; autoregressive graphs may bind
+`LANGUAGE_INDEX` (`49`). Voice conditioning uses reference audio via
+`ModelContract.audio_input` (`AudioInputCapacity`) and an exclusive
+`AUDIO_ENCODE` (`18`) graph binding `AUDIO_TENSOR` (`50`), `AUDIO_LENGTH`
+(`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via
+`AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
+or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
 ### Iterative diffusion and omni graphs
 

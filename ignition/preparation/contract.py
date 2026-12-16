@@ -106,7 +106,6 @@ def text_inputs(kind):
                    b("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN),
                    b("lookahead_token_ids", p.PROMPT_LOOKAHEAD_TOKEN, p.PACKED_TOKEN),
                    b("lookahead_query_lengths", p.PROMPT_LOOKAHEAD_LENGTH),
-                   b("voice_indices", p.VOICE_INDEX, padding=-1),
                    b("language_indices", p.LANGUAGE_INDEX, padding=-1),
                    b("audio_feature_slots", p.AUDIO_FEATURE_SLOT, padding=-1)]
     if kind == "scored_prefill":
@@ -401,11 +400,9 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
-def speech_frontend(*, voices=(), default_voice="", languages=(), default_language="", supports_instructions=False):
-    """Speech frontend metadata declaring preset voices, languages, and style instruction support."""
+def speech_frontend(*, languages=(), default_language="", supports_instructions=False):
+    """Speech frontend metadata declaring languages and style instruction support."""
     return dict(
-        voices=list(voices),
-        default_voice=default_voice,
         languages=list(languages),
         default_language=default_language,
         supports_instructions=bool(supports_instructions),

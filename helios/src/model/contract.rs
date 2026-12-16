@@ -62,7 +62,7 @@ contract_enum!(ValueSource {
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
-    VoiceIndex = 49, LanguageIndex = 50, AudioTensor = 51, AudioFeatureSlot = 52, AudioLength = 53,
+    LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -739,7 +739,7 @@ pub struct FrontendContract {
     pub speech: Option<SpeechFrontendContract>,
 }
 
-/// Speech frontend metadata declaring preset voices, languages, and style instructions.
+/// Speech frontend metadata declaring supported languages and style instructions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -751,10 +751,6 @@ pub struct FrontendContract {
 )]
 pub struct SpeechFrontendContract {
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
-    pub voices: Vec<String>,
-    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
-    pub default_voice: String,
-    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub languages: Vec<String>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub default_language: String,
@@ -764,15 +760,6 @@ pub struct SpeechFrontendContract {
 
 impl SpeechFrontendContract {
     pub fn validate(&self) -> Result<()> {
-        let mut seen_voices = std::collections::HashSet::new();
-        for voice in &self.voices {
-            if voice.is_empty() || !seen_voices.insert(voice.as_str()) {
-                return Err("speech frontend voices must be nonempty and unique".into());
-            }
-        }
-        if !self.default_voice.is_empty() && !seen_voices.contains(self.default_voice.as_str()) {
-            return Err("speech frontend default_voice must appear in voices".into());
-        }
         let mut seen_languages = std::collections::HashSet::new();
         for language in &self.languages {
             if language.is_empty() || !seen_languages.insert(language.as_str()) {
@@ -1270,11 +1257,11 @@ impl PreparedContract {
                 {
                     return Err("audio_feature_slot belongs only to audio_encode or prefill graphs".into());
                 }
-                if matches!(input.source, ValueSource::VoiceIndex | ValueSource::LanguageIndex)
+                if input.source == ValueSource::LanguageIndex
                     && !text_forward
                     && !matches!(descriptor.kind, GraphKind::Init | GraphKind::Restore)
                 {
-                    return Err("voice_index and language_index belong only to autoregressive graphs".into());
+                    return Err("language_index belongs only to autoregressive graphs".into());
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
                 let mut stride = 1;

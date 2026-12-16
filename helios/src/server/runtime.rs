@@ -99,14 +99,11 @@ impl Prompt {
     }
 
     /// Domain-separated prefix-cache salt isolating speech requests that differ
-    /// in voice, language, or reference audio (including across GPU and host
-    /// prefix caches and intra-batch fanout). Returns the raw caller salt when
-    /// no speech conditioning fields are set.
+    /// in language or reference audio (including across GPU and host prefix
+    /// caches and intra-batch fanout). Returns the raw caller salt when no
+    /// speech conditioning fields are set.
     pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
-        if self.data.voice_index.is_none()
-            && self.data.language_index.is_none()
-            && self.data.audio_reference.is_none()
-        {
+        if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
             return self.cache_salt().map(std::borrow::Cow::Borrowed);
         }
         use sha2::{Digest, Sha256};
@@ -117,13 +114,6 @@ impl Prompt {
                 hasher.update([1u8]);
                 hasher.update((salt.len() as u64).to_le_bytes());
                 hasher.update(salt.as_bytes());
-            }
-            None => hasher.update([0u8]),
-        }
-        match self.data.voice_index {
-            Some(voice) => {
-                hasher.update([1u8]);
-                hasher.update(voice.to_le_bytes());
             }
             None => hasher.update([0u8]),
         }
@@ -3695,7 +3685,6 @@ impl<'a> Worker<'a> {
                         && leader.prompt.core_parameters == requests[i].prompt.core_parameters
                         && leader.prompt.effective_cache_salt()
                             == requests[i].prompt.effective_cache_salt()
-                        && leader.prompt.data.voice_index == requests[i].prompt.data.voice_index
                         && leader.prompt.data.language_index
                             == requests[i].prompt.data.language_index
                         && leader.prompt.data.audio_reference.as_ref().map(|a| {

@@ -86,8 +86,6 @@ pub struct AudioOutputVariant {
 /// Structural speech generation capabilities derived from `FrontendContract.speech` and `AudioInputCapabilities`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechCapabilities {
-    pub voices: Vec<String>,
-    pub default_voice: String,
     pub languages: Vec<String>,
     pub default_language: String,
     pub supports_instructions: bool,
@@ -368,8 +366,6 @@ impl CoreCapabilities {
         let speech = if !audio_outputs.is_empty() || contract.frontend.speech.is_some() {
             let sf = contract.frontend.speech.as_ref();
             Some(SpeechCapabilities {
-                voices: sf.map(|s| s.voices.clone()).unwrap_or_default(),
-                default_voice: sf.map(|s| s.default_voice.clone()).unwrap_or_default(),
                 languages: sf.map(|s| s.languages.clone()).unwrap_or_default(),
                 default_language: sf.map(|s| s.default_language.clone()).unwrap_or_default(),
                 supports_instructions: sf.is_some_and(|s| s.supports_instructions),
