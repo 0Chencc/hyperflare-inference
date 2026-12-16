@@ -411,6 +411,12 @@ impl CoreCapabilities {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
     }
 
+    /// Whether this core exposes at least one streaming autoregressive audio output variant
+    /// (`/v1/audio/speech`, `/v1/audio/voices`).
+    pub fn serves_audio_speech(&self) -> bool {
+        self.produces(Modality::Audio) && self.audio_outputs.iter().any(|v| v.streaming)
+    }
+
     /// Verify every `VIDEO_NV12_U8` variant has a unique
     /// `(batch_capacity, width, height, frames, fps)` identity in `manifest`.
     pub fn validate_unique_video_variants(&self, manifest: &ExecutionManifest) -> Result<()> {

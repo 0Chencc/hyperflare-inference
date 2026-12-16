@@ -250,7 +250,7 @@ impl ModelCatalog {
             "image_generation"
         } else if produces_video {
             "video_generation"
-        } else if capabilities.produces(Modality::Audio) && !capabilities.audio_outputs.is_empty() {
+        } else if capabilities.serves_audio_speech() {
             "audio_speech"
         } else {
             "chat"
@@ -273,7 +273,7 @@ impl ModelCatalog {
         if produces_video {
             supported_endpoints.push("/v1/videos");
         }
-        if capabilities.produces(Modality::Audio) && !capabilities.audio_outputs.is_empty() {
+        if capabilities.serves_audio_speech() {
             supported_endpoints.push("/v1/audio/speech");
             supported_endpoints.push("/v1/audio/voices");
         }
@@ -336,7 +336,7 @@ impl ModelCatalog {
         if produces_video {
             ollama_capabilities.push("video_generation");
         }
-        if capabilities.produces(Modality::Audio) && !capabilities.audio_outputs.is_empty() {
+        if capabilities.serves_audio_speech() {
             ollama_capabilities.push("audio_speech");
         }
         let details = json!({

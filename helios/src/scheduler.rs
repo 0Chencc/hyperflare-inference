@@ -2440,6 +2440,10 @@ impl RequestScheduler {
     pub fn has_available_audio_slot(&self) -> bool {
         !self.free_audio_slots.is_empty()
     }
+
+    pub fn free_audio_slot_count(&self) -> usize {
+        self.free_audio_slots.len()
+    }
     pub fn request(&self, handle: RequestHandle) -> Result<&LiveRequest> {
         self.slots
             .get(handle.slot as usize)

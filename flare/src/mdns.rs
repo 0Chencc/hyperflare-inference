@@ -79,7 +79,7 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     if capabilities.serves_video() {
         tokens.push(VIDEO_PROTOCOL);
     }
-    if capabilities.produces(Modality::Audio) && !capabilities.audio_outputs.is_empty() {
+    if capabilities.serves_audio_speech() {
         tokens.push(AUDIO_SPEECH_PROTOCOL);
     }
     (!tokens.is_empty()).then(|| tokens.join(","))

@@ -549,6 +549,52 @@ pub fn validate_continuation_prompt_data(
             return Err("image layout does not declare atomic spans".into());
         }
     }
+    if let Some(audio) = &data.audio_reference {
+        let cap = &config.contract.audio_input;
+        if !cap.enabled()
+            || audio.sample_rate != cap.sample_rate
+            || audio.channels != cap.channels
+            || audio.samples_per_channel == 0
+            || audio.samples_per_channel > cap.max_samples
+            || usize::from(audio.channels)
+                .checked_mul(audio.samples_per_channel)
+                .is_none_or(|expected| expected != audio.planar.len())
+        {
+            return Err("prompt reference audio violates prepared audio_input geometry".into());
+        }
+    }
+    if let Some(voice_index) = data.voice_index {
+        let speech = config.contract.frontend.speech.as_ref();
+        let binds_voice = config.contract.graphs.iter().any(|g| {
+            g.inputs
+                .iter()
+                .any(|i| i.source == contract::ValueSource::VoiceIndex)
+        });
+        let valid = voice_index >= 0
+            && match speech.filter(|s| !s.voices.is_empty()) {
+                Some(s) => (voice_index as usize) < s.voices.len(),
+                None => binds_voice,
+            };
+        if !valid {
+            return Err("prompt voice_index violates prepared speech contract".into());
+        }
+    }
+    if let Some(language_index) = data.language_index {
+        let speech = config.contract.frontend.speech.as_ref();
+        let binds_language = config.contract.graphs.iter().any(|g| {
+            g.inputs
+                .iter()
+                .any(|i| i.source == contract::ValueSource::LanguageIndex)
+        });
+        let valid = language_index >= 0
+            && match speech.filter(|s| !s.languages.is_empty()) {
+                Some(s) => (language_index as usize) < s.languages.len(),
+                None => binds_language,
+            };
+        if !valid {
+            return Err("prompt language_index violates prepared speech contract".into());
+        }
+    }
     Ok(())
 }
 

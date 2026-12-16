@@ -1104,6 +1104,12 @@ pub(super) fn apply_diffusion_completion(
     now_ns: u64,
 ) -> Result<()> {
     let timing = completion.timing;
+    if completion.records.iter().any(|record| record.reserved != 0) {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "non-audio diffusion completion record reserved field must be zero",
+        ));
+    }
     scheduler.advance_to(now_ns)?;
     let events = scheduler.complete_diffusion(completion.fence, &completion.records, timing)?;
     metrics.replay_completed(now_ns, timing, 0);

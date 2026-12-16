@@ -2049,3 +2049,117 @@ fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budge
     }
     assert!(tampered_batch.validate().is_err());
 }
+
+#[test]
+fn decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds() {
+    let encode = |rows: &[CompletionRecord]| -> Vec<u8> {
+        rows.iter()
+            .flat_map(|row| row.fields())
+            .flat_map(i64::to_le_bytes)
+            .collect()
+    };
+    let make_row = |status: i64, reserved: i64| CompletionRecord {
+        generation: if status == 0 { 0 } else { 1 },
+        submission_sequence: if status == 0 { 0 } else { 9 },
+        consumed_tokens: if status == 0 { 0 } else { 4 },
+        generated_tokens: if status == 0 { 0 } else { 1 },
+        token_id: if matches!(status, 1 | 2) { 5 } else { -1 },
+        status,
+        error_code: if status == 3 { 2 } else { 0 },
+        reserved,
+        vector: Some(TokenVector {
+            emitted_count: if matches!(status, 1 | 2) { 1 } else { 0 },
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            model_reserved: -1,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: {
+                let mut t = vec![-1; 16];
+                if matches!(status, 1 | 2) {
+                    t[0] = 5;
+                }
+                t
+            },
+        }),
+    };
+
+    // Non-audio decode_records strictly requires reserved == 0 even on active status 1/2 lanes.
+    let active_nonzero = vec![make_row(1, 32), make_row(0, 0)];
+    assert!(
+        transport::decode_records(&encode(&active_nonzero), Fence(9), 2, VECTOR_RECORD_FIELDS)
+            .is_err()
+    );
+
+    // Audio-enabled decoding allows non-negative reserved on status 1 and 2, rejects negative,
+    // and still strictly requires reserved == 0 on inactive (0) and error (3) lanes.
+    let decoded = transport::decode_records_with_options(
+        &encode(&active_nonzero),
+        Fence(9),
+        2,
+        VECTOR_RECORD_FIELDS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(decoded[0].reserved, 32);
+    assert_eq!(decoded[0].validate_audio_output_samples(64).unwrap(), 32);
+    assert!(
+        decoded[0].validate_audio_output_samples(31).is_err(),
+        "validate_audio_output_samples must enforce max_samples"
+    );
+
+    let finished_nonzero = vec![make_row(2, 16), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&finished_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_ok()
+    );
+
+    let negative = vec![make_row(1, -1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&negative),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    let inactive_nonzero = vec![make_row(0, 1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&inactive_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    let error_nonzero = vec![make_row(3, 1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&error_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    // validate_audio_output_samples boundary checks.
+    assert_eq!(make_row(1, 0).validate_audio_output_samples(64).unwrap(), 0);
+    assert_eq!(make_row(1, 64).validate_audio_output_samples(64).unwrap(), 64);
+    assert!(make_row(1, 65).validate_audio_output_samples(64).is_err());
+    assert!(make_row(1, -1).validate_audio_output_samples(64).is_err());
+}

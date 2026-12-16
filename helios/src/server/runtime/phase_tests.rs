@@ -256,12 +256,13 @@ impl Fixture {
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
+        let prompt = Self::prompt_for(tokens, limit, data);
         (
             Incoming {
                 _capacity: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
-                prompt: Self::prompt_for(tokens, limit, data),
+                prompt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -4028,6 +4029,7 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
@@ -4245,6 +4247,7 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     );
     for incoming in &worker.pending {
         assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));

@@ -1911,13 +1911,17 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
+        let graph = &self.manifest.graphs[pending.graph_index];
+        let allow_audio_output_samples =
+            !graph.output_bindings.is_empty() && !graph.kind.is_diffusion();
         // SAFETY: The transfer event covers this frame's records. Its slot cannot
         // be submitted again until poll returns the decoded completion.
-        let records = match decode_records(
+        let records = match decode_records_with_options(
             unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
+            allow_audio_output_samples,
         ) {
             Ok(records) => records,
             Err(error) => {
@@ -2564,11 +2568,22 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn decode_records(
     bytes: &[u8],
     fence: Fence,
     capacity: usize,
     fields: usize,
+) -> Result<CompletionRecords> {
+    decode_records_with_options(bytes, fence, capacity, fields, false)
+}
+
+pub(super) fn decode_records_with_options(
+    bytes: &[u8],
+    fence: Fence,
+    capacity: usize,
+    fields: usize,
+    allow_audio_output_samples: bool,
 ) -> Result<CompletionRecords> {
     if !(1..=REQUEST_LANES).contains(&capacity)
         || fields <= COMPLETION_METADATA_FIELDS
@@ -2614,8 +2629,13 @@ pub(super) fn decode_records(
             ));
         }
         record.validate_vector()?;
+        let invalid_reserved = if allow_audio_output_samples && matches!(record.status, 1 | 2) {
+            record.reserved < 0
+        } else {
+            record.reserved != 0
+        };
         if !(0..=3).contains(&record.status)
-            || record.reserved < 0
+            || invalid_reserved
             || (record.status != 0
                 && (record.generation <= 0
                     || record.submission_sequence != fence.0 as i64

@@ -2922,7 +2922,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(4),
         vision_token_indices: vec![-1, 0, 1, -1],
         spans: vec![],
-            ..PromptData::default()
+        ..PromptData::default()
     };
     validate_prompt_data(&cfg, &initial_tokens, &initial_data).unwrap();
 
@@ -2931,7 +2931,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(4),
         vision_token_indices: vec![-1, -1, 1, -1],
         spans: vec![],
-            ..PromptData::default()
+        ..PromptData::default()
     };
     assert!(validate_prompt_data(&cfg, &initial_tokens, &unindexed_initial).is_err());
 
@@ -2941,7 +2941,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(6),
         vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
         spans: vec![],
-            ..PromptData::default()
+        ..PromptData::default()
     };
     assert!(validate_prompt_data(&cfg, &cont_tokens, &cont_data).is_err());
     validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 4).unwrap();
@@ -2969,7 +2969,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(6),
         vision_token_indices: vec![-1, -1, 1, -1, -1, -1],
         spans: vec![],
-            ..PromptData::default()
+        ..PromptData::default()
     };
     assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_prefix, 4).is_err());
 
@@ -2978,7 +2978,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(6),
         vision_token_indices: vec![-1, 0, 1, -1, -1, 2],
         spans: vec![],
-            ..PromptData::default()
+        ..PromptData::default()
     };
     assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_suffix_index, 4).is_err());
 
@@ -3308,4 +3308,347 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
             .contains("packed prefill graph does not support image-conditioned lanes"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data() {
+    use crate::execution::{BufferDescriptor, Dtype, GraphKind};
+    use crate::model::contract::{
+        AudioInputCapabilities, GraphContract, GraphOperation, InputIndexing,
+        SpeechFrontendContract, ValueSource,
+    };
+
+    let mut cfg = config();
+    cfg.contract
+        .graphs
+        .retain(|g| g.kind != GraphOperation::Speculative);
+    cfg.contract.audio_input = AudioInputCapabilities {
+        sample_rate: 24_000,
+        channels: 1,
+        max_samples: 128,
+        feature_slots: 2,
+        supports_ref_text: true,
+    };
+    cfg.contract.frontend.speech = Some(SpeechFrontendContract {
+        voices: vec!["alice".into(), "bob".into()],
+        default_voice: "alice".into(),
+        languages: vec!["en".into(), "es".into()],
+        default_language: "en".into(),
+        supports_instructions: true,
+    });
+    let mut manifest = manifest(&cfg);
+    cfg.contract.graphs.push(GraphContract {
+        graph: "audio_encode".into(),
+        kind: GraphOperation::AudioEncode,
+        state_rows_per_request: 1,
+        inputs: vec![
+            super::testing::binding("ae_slot", ValueSource::RequestSlot, InputIndexing::Scalar, 0, 0),
+            super::testing::binding("ae_gen", ValueSource::RequestGeneration, InputIndexing::Scalar, 0, 0),
+            super::testing::binding("ae_feature_slot", ValueSource::AudioFeatureSlot, InputIndexing::Scalar, 0, 0),
+            super::testing::binding("ae_length", ValueSource::AudioLength, InputIndexing::Scalar, 0, 0),
+            super::testing::binding("ae_tensor", ValueSource::AudioTensor, InputIndexing::Scalar, 0, 0),
+        ],
+        outputs: vec![],
+        state: vec![],
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+    });
+    let mut prefill_packed = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == "Prefill-2-1")
+        .unwrap()
+        .clone();
+    prefill_packed.graph = "prefill_packed".into();
+    prefill_packed.inputs.push(super::testing::binding(
+        "audio_slots_row",
+        ValueSource::AudioFeatureSlot,
+        InputIndexing::SubmissionRow,
+        0,
+        -1,
+    ));
+    cfg.contract.graphs.push(prefill_packed);
+
+    // Add AudioTensor buffer with Float32 [1, 128] and AudioEncode graph (batch=1, tokens=1).
+    let next_offset = manifest.input_frame_bytes;
+    let align = |off: usize, a: usize| (off + a - 1) & !(a - 1);
+    let mut cursor = align(next_offset, 8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>| -> crate::execution::InputBinding {
+        let elems: usize = shape.iter().product();
+        let nbytes = elems * dtype.size();
+        cursor = align(cursor, dtype.size());
+        let off = cursor;
+        cursor += nbytes;
+        let device_addr = 0x1000_0000usize + off;
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            dtype,
+            shape,
+            strides,
+            nbytes,
+            address: device_addr,
+        });
+        crate::execution::InputBinding {
+            buffer_name: name.into(),
+            host_offset: off,
+            nbytes,
+        }
+    };
+    let reserved = manifest.graphs[0].input_bindings[..2].to_vec();
+    let ae_bindings = vec![
+        reserved[0].clone(),
+        reserved[1].clone(),
+        add_buf("ae_slot", Dtype::Int32, vec![1]),
+        add_buf("ae_gen", Dtype::Int64, vec![1]),
+        add_buf("ae_feature_slot", Dtype::Int32, vec![1]),
+        add_buf("ae_length", Dtype::Int32, vec![1]),
+        add_buf("ae_tensor", Dtype::Float32, vec![1, 128]),
+    ];
+    let audio_slots_row = add_buf(
+        "audio_slots_row",
+        Dtype::Int32,
+        vec![cfg.limits.request_capacity()],
+    );
+    manifest.input_frame_bytes = align(cursor, 8);
+    let max_handle = manifest.graphs.iter().map(|g| g.handle).max().unwrap_or(1);
+    manifest.graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        handle: max_handle + 1,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        input_bindings: ae_bindings,
+        output_bindings: vec![],
+        ..manifest.graphs[0].clone()
+    });
+    let mut packed_desc = manifest
+        .graphs
+        .iter()
+        .find(|g| g.name == "Prefill-2-1")
+        .unwrap()
+        .clone();
+    packed_desc.name = "prefill_packed".into();
+    packed_desc.handle = max_handle + 2;
+    packed_desc.batch_capacity = 2;
+    packed_desc.token_capacity = 64;
+    packed_desc.packed_token_capacity = 128;
+    packed_desc.input_bindings.push(audio_slots_row);
+    manifest.graphs.push(packed_desc);
+    for (i, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = i + 1;
+    }
+
+    // Manifest and catalog accept (1, 1) AudioEncode and reject batch_capacity == 2.
+    manifest.validate().unwrap();
+    crate::model::catalog::validate(&cfg, &manifest).unwrap();
+    let mut bad_batch = manifest.clone();
+    bad_batch
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphKind::AudioEncode)
+        .unwrap()
+        .batch_capacity = 2;
+    assert!(bad_batch.validate().is_err());
+
+    // Missing AudioEncode when audio_input.enabled() must be rejected by catalog validation.
+    let mut missing_ae = manifest.clone();
+    missing_ae.graphs.retain(|g| g.kind != GraphKind::AudioEncode);
+    assert!(crate::model::catalog::validate(&cfg, &missing_ae).is_err());
+
+    // Inputs::new must reject AudioFeatureSlot with Scalar indexing on packed prefill (B >= 2).
+    let mut bad_scalar_cfg = cfg.clone();
+    bad_scalar_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == "prefill_packed")
+        .unwrap()
+        .inputs
+        .last_mut()
+        .unwrap()
+        .indexing = InputIndexing::Scalar;
+    assert!(Inputs::new(&bad_scalar_cfg, &manifest).is_err());
+
+    // Inputs::new must reject AudioLength with elements > 1.
+    let mut bad_len_manifest = manifest.clone();
+    let len_buf = bad_len_manifest
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "ae_length")
+        .unwrap();
+    len_buf.shape = vec![2];
+    len_buf.nbytes = 8;
+    assert!(Inputs::new(&cfg, &bad_len_manifest).is_err());
+
+    // Valid Inputs::new + pack_audio_encode packs slot, generation, audio_slot, length, and zero-padded f32 audio.
+    let mut inputs = Inputs::new(&cfg, &manifest).unwrap();
+    let audio = crate::model::PreparedAudioInput {
+        sample_rate: 24_000,
+        channels: 1,
+        samples_per_channel: 20,
+        planar: (0..20).map(|i| (i as f32 + 1.0) * 0.05).collect(),
+    };
+    let handle = crate::scheduler::RequestHandle {
+        slot: 1,
+        generation: 7,
+    };
+    inputs.pack_audio_encode(&cfg, handle, 1, &audio).unwrap();
+    let uploads = inputs.uploads();
+    let find_u = |name: &str| uploads.iter().find(|u| u.buffer == name).unwrap().bytes;
+    assert_eq!(i32::from_le_bytes(find_u("ae_slot").try_into().unwrap()), 1);
+    assert_eq!(i64::from_le_bytes(find_u("ae_gen").try_into().unwrap()), 7);
+    assert_eq!(
+        i32::from_le_bytes(find_u("ae_feature_slot").try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        i32::from_le_bytes(find_u("ae_length").try_into().unwrap()),
+        20
+    );
+    let tensor_bytes = find_u("ae_tensor");
+    assert_eq!(tensor_bytes.len(), 128 * 4);
+    assert_eq!(
+        f32::from_le_bytes(tensor_bytes[0..4].try_into().unwrap()),
+        0.05
+    );
+    assert_eq!(
+        f32::from_le_bytes(tensor_bytes[20 * 4..21 * 4].try_into().unwrap()),
+        0.0
+    );
+
+    // Packed prefill (B >= 2) must reject audio-conditioned lanes at packing time.
+    let mut scheduler = crate::scheduler::RequestScheduler::new(
+        cfg.identity,
+        cfg.limits,
+        crate::model::scheduler_capabilities_with_manifest(&cfg, &manifest).unwrap(),
+    )
+    .unwrap();
+    scheduler.set_audio_input_slots(2);
+    let h0 = scheduler
+        .admit(crate::scheduler::RequestSpec {
+            prompt: vec![1; 32],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let h1 = scheduler
+        .admit(crate::scheduler::RequestSpec {
+            prompt: vec![2; 32],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    scheduler.assign_audio_input(h0).unwrap();
+    let make_adm = |h: crate::scheduler::RequestHandle, tok: u32| Admission {
+        handle: h,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: vec![tok; 32],
+        data: PromptData {
+            positions: (0..32).map(|i| [i as i64; 3]).collect(),
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    };
+    let mut admissions: Vec<Option<Admission>> =
+        (0..cfg.limits.request_capacity()).map(|_| None).collect();
+    admissions[h0.slot as usize] = Some(make_adm(h0, 1));
+    admissions[h1.slot as usize] = Some(make_adm(h1, 2));
+    let packed_step = crate::scheduler::ScheduledStep {
+        kind: GraphKind::Prefill,
+        batch_capacity: 2,
+        token_capacity: 64,
+        packed_token_capacity: 128,
+        draft_tokens: 0,
+        mixed: None,
+        requires_feedback: false,
+        lanes: vec![
+            crate::scheduler::ScheduledLane {
+                request: h0,
+                start_position: 0,
+                tokens: 32,
+            },
+            crate::scheduler::ScheduledLane {
+                request: h1,
+                start_position: 0,
+                tokens: 32,
+            },
+        ],
+    };
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &packed_step, &admissions)
+        .expect_err("packed prefill must reject audio-conditioned lanes");
+    assert!(
+        err.to_string()
+            .contains("packed prefill graph does not support audio-conditioned lanes"),
+        "unexpected error: {err}"
+    );
+
+    // validate_prompt_data rejects invalid audio_reference, voice_index, and language_index.
+    let valid_positions: Vec<[i64; 3]> = (0..4).map(|i| [i; 3]).collect();
+    let valid_tokens = vec![1, 2, 3, 4];
+    let ok_data = PromptData {
+        positions: valid_positions.clone(),
+        voice_index: Some(1),
+        language_index: Some(0),
+        audio_reference: Some(audio.clone()),
+        ..Default::default()
+    };
+    validate_prompt_data(&cfg, &valid_tokens, &ok_data).unwrap();
+
+    let mut bad_sr = ok_data.clone();
+    bad_sr.audio_reference.as_mut().unwrap().sample_rate = 16_000;
+    assert!(validate_prompt_data(&cfg, &valid_tokens, &bad_sr).is_err());
+
+    let mut bad_len = ok_data.clone();
+    bad_len.audio_reference.as_mut().unwrap().samples_per_channel = 129;
+    bad_len.audio_reference.as_mut().unwrap().planar = vec![0.0; 129];
+    assert!(validate_prompt_data(&cfg, &valid_tokens, &bad_len).is_err());
+
+    let mut bad_voice = ok_data.clone();
+    bad_voice.voice_index = Some(2);
+    assert!(validate_prompt_data(&cfg, &valid_tokens, &bad_voice).is_err());
+
+    let mut bad_lang = ok_data.clone();
+    bad_lang.language_index = Some(-1);
+    assert!(validate_prompt_data(&cfg, &valid_tokens, &bad_lang).is_err());
+
+    // serves_audio_speech is true only when a streaming AUDIO_PCM_F32 variant exists.
+    let mut caps = crate::model::CoreCapabilities::from_contract(&cfg.contract, &manifest).unwrap();
+    assert!(!caps.serves_audio_speech());
+    caps.output_modalities.push(crate::model::Modality::Audio);
+    caps.audio_outputs.push(crate::model::AudioOutputVariant {
+        graph_name: "diffusion_audio".into(),
+        graph_index: 0,
+        buffer: "audio_out".into(),
+        sample_rate: 24_000,
+        channels: 1,
+        max_samples_per_step: 64,
+        streaming: false,
+        default_variant: true,
+    });
+    assert!(!caps.serves_audio_speech());
+    caps.audio_outputs[0].streaming = true;
+    assert!(caps.serves_audio_speech());
 }

@@ -307,7 +307,7 @@ must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 `scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, `vision`,
-`diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
+`audio_encode`, `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
@@ -332,6 +332,8 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
+- `audio_encode` uses `batch_capacity = 1` and `token_capacity = 1`, encoding
+  one reference-audio input into a prepared speaker-embedding feature slot.
 - `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
   `batch_capacity` in `1..=request_slots` (at most 64), `speculation_enabled`
   disabled or absent, and positive `token_capacity` (prompt token capacity for
@@ -442,7 +444,10 @@ Each completion lane begins with eight signed 64-bit fields: (0) positive
 request generation (`<= INT64_MAX`), (1) submission sequence, (2) consumed-token
 count, (3) generated-token count, (4) sampled token ID or `-1`, (5) status (`0`
 inactive, `1` running, `2` finished, `3` error), (6) error code (`0` on
-success), and (7) reserved (`0`). Indices `8` through `15 + T` carry:
+success), and (7) `output_samples` for active lanes (`status` `1` or `2`) on
+non-diffusion graphs declaring `AUDIO_PCM_F32` (in `0..=max_samples_per_step`),
+or `0` on all other graphs and inactive/error lanes. Indices `8` through
+`15 + T` carry:
 
 | Index | Meaning |
 |---|---|
@@ -479,8 +484,9 @@ influence future scheduling only, never sampling or acceptance.
 
 Lane index equals physical request slot; captured finalizers scatter packed rows
 and mark unused lanes inactive. Active lanes carry the submitted sequence and
-request generation; finished requests suppress further mutation. Maintenance and
-vision require an active completion for every submitted live lane.
+request generation; finished requests suppress further mutation. Maintenance,
+`vision`, and `audio_encode` require an active completion for every submitted
+live lane.
 
 The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
@@ -495,7 +501,7 @@ non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
 `ThreadedExecutor`, and multi-process `TensorParallelExecutor` when no
 age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
 completion-input, probe, or stale-cost barrier is active. `scored_prefill`, `mixed`, `resume`, `vision`,
-`diffusion_encode`, `diffusion_decode`, any graph with non-empty
+`audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
 `output_bindings`, and state operations drain the window before replay. Among stop constraints, synchronous host-uploaded device grammar enforcement
 requires an empty window, whereas asynchronous mid-graph grammar delivery
 (`Execution.grammar_delivery`) and host string or token-sequence stops keep

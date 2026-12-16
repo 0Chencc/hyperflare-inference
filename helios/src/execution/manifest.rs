@@ -1495,6 +1495,7 @@ impl ExecutionManifest {
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::AudioEncode => graph.batch_capacity == 1 && graph.token_capacity == 1,
                 GraphKind::DiffusionEncode
                 | GraphKind::DiffusionDenoise
                 | GraphKind::DiffusionDecode => {
