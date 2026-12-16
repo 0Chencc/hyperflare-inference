@@ -43,7 +43,8 @@ def resolve_model(configuration: Configuration, name: str | None, *, recipes=Non
 
 
 def resolve_parameters(model: ResolvedModel, args, configuration: Configuration | None = None, *,
-                       multi_host: bool = False, lcm_shards: int | None = None) -> RecipeParameters:
+                       multi_host: bool = False, lcm_shards: int | None = None,
+                       tp_sizes: tuple[int, ...] = ()) -> RecipeParameters:
     """Resolve `model.recipe.parameters` from CLI arguments and static host configuration."""
     from ignition.preparation.core_snapshot import current_lcm_shards
 
@@ -60,6 +61,7 @@ def resolve_parameters(model: ResolvedModel, args, configuration: Configuration 
         root=model.recipe.parameters,
         defaults=model.recipe.parameters,
         lcm_shards=effective_lcm_shards,
+        tp_sizes=tuple(tp_sizes),
         explicit_flags=explicit_flags_from_args(args),
         command=getattr(args, "command", None),
     )

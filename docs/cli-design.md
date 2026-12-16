@@ -150,7 +150,11 @@ errors, and resolved values serialize into `PreparationManifest`.
   deduplicating peer LCM atoms into rank zero's atom store before assembling one
   unified core. `--fail-on-divergence` fails export if any shared or partitioned
   view produces distinct SHA-256 bytes across deployments instead of routing
-  diverged views per-TP.
+  diverged views per-TP. `--max-concurrency` accepts either a single positive
+  integer `N` or a per-TP schedule `TP:N,...` (for example `1:32,2:64`, with
+  unlisted `--tp` sizes retaining their default); per-TP schedules require
+  `--tp`, reject TP keys absent from `--tp`, and resolve to plain integers on
+  each child deployment.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
   (request capacity, actual proposal draws, per-request width, aggregate target
   rows); standalone proposal/verification graphs are not loadable. `--no-mtp`

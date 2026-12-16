@@ -19,7 +19,7 @@ worker processes and multi-host rank handoffs.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 import re
@@ -130,6 +130,7 @@ class ParameterContext:
     gpus: tuple[Any, ...] = ()
     world_size: int | None = None
     lcm_shards: int | None = None
+    tp_sizes: tuple[int, ...] = ()
     explicit_flags: frozenset[str] = frozenset()
     command: str | None = None
 
@@ -151,6 +152,126 @@ class UnifiedExportVariant:
     strip_flags: tuple[str, ...] = ()
     extra_args: tuple[str, ...] = ()
     optional_on_capacity_error: bool = False
+
+
+def flags_from_extra_args(extra_args: Sequence[str]) -> frozenset[str]:
+    """Return `--flag` names introduced by child `extra_args` tokens."""
+    flags: set[str] = set()
+    for token in extra_args:
+        if token == "--":
+            break
+        if token.startswith("--"):
+            flag, _, _ = token.partition("=")
+            flags.add(flag)
+    return frozenset(flags)
+
+
+def _parse_max_concurrency_arg(raw: str) -> int | str:
+    """Convert scalar `--max-concurrency N` to int while preserving `TP:N,...` schedules."""
+    if ":" in raw:
+        return raw
+    try:
+        return int(raw)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"invalid int or TP:N,... schedule: {raw!r}") from error
+
+
+def parse_tp_int_schedule(
+    raw: str | int,
+    *,
+    flag: str,
+    min_value: int = 1,
+    max_value: int | None = None,
+) -> int | dict[int, int]:
+    """Parse either a single positive integer `N` or a per-TP mapping `TP:N,...`."""
+    def _check_range(value: int, *, label: str) -> None:
+        if max_value is not None and not (min_value <= value <= max_value):
+            raise UsageError(f"{label} must be {min_value} through {max_value}; got {value}")
+        if value < min_value:
+            raise UsageError(f"{label} must be at least {min_value}; got {value}")
+
+    if isinstance(raw, bool):
+        raise UsageError(f"{flag} must be an integer or TP:N,... schedule")
+    if isinstance(raw, int):
+        _check_range(raw, label=flag)
+        return raw
+    text = str(raw).strip()
+    if not text:
+        raise UsageError(f"{flag} requires an integer or TP:N,... schedule")
+    if ":" not in text:
+        try:
+            value = int(text)
+        except ValueError as error:
+            raise UsageError(
+                f"invalid {flag} value {raw!r}; expected an integer or TP:N,... schedule"
+            ) from error
+        _check_range(value, label=flag)
+        return value
+    entries: dict[int, int] = {}
+    for part in text.split(","):
+        item = part.strip()
+        if not item or ":" not in item:
+            raise UsageError(
+                f"invalid {flag} entry {part!r}; expected comma-separated TP:N pairs, e.g. 1:32,2:64"
+            )
+        tp_text, sep, val_text = item.partition(":")
+        if not sep or ":" in val_text:
+            raise UsageError(
+                f"invalid {flag} entry {part!r}; expected TP:N, e.g. 1:32,2:64"
+            )
+        try:
+            tp = int(tp_text.strip())
+            value = int(val_text.strip())
+        except ValueError as error:
+            raise UsageError(
+                f"invalid {flag} entry {part!r}; TP and value must be positive integers"
+            ) from error
+        if tp <= 0:
+            raise UsageError(f"{flag} tensor-parallel size must be positive; got {tp}")
+        if tp in entries:
+            raise UsageError(f"duplicate tensor-parallel size {tp} in {flag}")
+        _check_range(value, label=f"{flag} for TP {tp}")
+        entries[tp] = value
+    if not entries:
+        raise UsageError(f"{flag} requires at least one TP:N entry")
+    return entries
+
+
+def validate_tp_int_schedule(
+    parsed: int | Mapping[int, int],
+    *,
+    tp_sizes: Sequence[int],
+    flag: str,
+) -> None:
+    """Validate that a per-TP integer schedule names only requested `--tp` sizes."""
+    if not isinstance(parsed, Mapping):
+        return
+    if not tp_sizes:
+        raise UsageError(f"{flag} per-TP mapping requires --tp")
+    allowed = set(tp_sizes)
+    for tp in parsed:
+        if tp not in allowed:
+            sizes_text = ",".join(str(size) for size in tp_sizes)
+            raise UsageError(f"{flag} names TP {tp} outside --tp {sizes_text}")
+
+
+def resolve_tp_int_value(
+    parsed: int | Mapping[int, int] | None,
+    *,
+    tp: int | None,
+    tp_sizes: Sequence[int],
+    default: int,
+    flag: str,
+) -> tuple[int, bool]:
+    """Resolve `(value, explicit_for_tp)` for one deployment from a scalar or per-TP schedule."""
+    if parsed is None:
+        return default, False
+    if isinstance(parsed, int):
+        return parsed, True
+    validate_tp_int_schedule(parsed, tp_sizes=tp_sizes, flag=flag)
+    if tp is not None and tp in parsed:
+        return parsed[tp], True
+    return default, False
 
 
 def _record_explicit(namespace: argparse.Namespace, option_string: str | None, dest: str) -> None:
@@ -403,10 +524,14 @@ class ParameterGroup:
                     "default": None,
                     "help": help_text,
                 }
-                if vtype is not str:
-                    kwargs["type"] = vtype
-                if spec.metavar is not None:
-                    kwargs["metavar"] = spec.metavar
+                if flag == "--max-concurrency" and context.command == "export":
+                    kwargs["type"] = _parse_max_concurrency_arg
+                    kwargs["metavar"] = "N|TP:N,..."
+                else:
+                    if vtype is not str:
+                        kwargs["type"] = vtype
+                    if spec.metavar is not None:
+                        kwargs["metavar"] = spec.metavar
                 choices = _resolved_choices(self, spec, context)
                 if choices is not None:
                     kwargs["choices"] = choices
@@ -490,6 +615,35 @@ class ParameterGroup:
                     value = bool(raw)
                 elif spec.native_value is not None and raw == spec.native_value:
                     value = None
+                elif dc_field.name == "max_concurrency" and isinstance(raw, str):
+                    max_limit = getattr(self, "max_concurrency_limit", None)
+                    parsed_mc = parse_tp_int_schedule(
+                        raw,
+                        flag="--max-concurrency",
+                        min_value=spec.min_value if spec.min_value is not None else 1,
+                        max_value=max_limit,
+                    )
+                    if isinstance(parsed_mc, dict):
+                        if context.command != "export":
+                            raise UsageError(
+                                "--max-concurrency per-TP mapping is supported by ignition export with --tp only"
+                            )
+                        validate_tp_int_schedule(
+                            parsed_mc, tp_sizes=context.tp_sizes, flag="--max-concurrency",
+                        )
+                        target_tp = (
+                            context.world_size
+                            if context.world_size is not None
+                            else (context.tp_sizes[0] if len(context.tp_sizes) == 1 else None)
+                        )
+                        if target_tp is not None and target_tp in parsed_mc:
+                            value = parsed_mc[target_tp]
+                        elif configuration is not None and spec.model_config_key is not None:
+                            value = configuration.max_concurrency(alias, default_value).value
+                        else:
+                            value = default_value
+                    else:
+                        value = parsed_mc
                 else:
                     value = raw
                 updates[dc_field.name] = value
@@ -1718,8 +1872,10 @@ class RecipeParameters(ParameterGroup):
                     else:
                         label, child_group, strip_flags, extra_args = variant
                         optional = False
+                    child_explicit = (ctx.explicit_flags - frozenset(strip_flags)) | flags_from_extra_args(extra_args)
+                    child_ctx = replace(ctx, explicit_flags=child_explicit)
                     child_params = child_group.adjust_resolved(
-                        replace(self, **{dc_field.name: child_group}), ctx,
+                        replace(self, **{dc_field.name: child_group}), child_ctx,
                     )
                     resolved.append(
                         UnifiedExportPlanEntry(

@@ -295,6 +295,7 @@ def _export_unified(
     parameters=None,
     context=None,
     tp_sizes: tuple[int, ...] = (),
+    max_concurrency_schedule: dict[int, int] | None = None,
     runner=_run_unified_child,
     session_factory=None,
 ) -> int:
@@ -306,7 +307,11 @@ def _export_unified(
     import threading
     from pathlib import Path
     from ignition import development
-    from ignition.parameters import UnifiedExportPlanEntry
+    from ignition.parameters import (
+        UnifiedExportPlanEntry,
+        flags_from_extra_args,
+        resolve_tp_int_value,
+    )
     from ignition.preparation.core_snapshot import payload_assemble_lcm, payload_convert_cache
     from ignition.progress import StartupProgress, phase
     from . import export_option_arities
@@ -395,15 +400,40 @@ def _export_unified(
                     topologies = session.accept(report=stage.update)
                 cluster_gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
 
+            def _tp_parameters_and_explicit(tp: int | None):
+                if max_concurrency_schedule is None or parameters is None:
+                    return parameters, explicit
+                default_mc = configuration.max_concurrency(
+                    model.checkpoint.alias, model.recipe.parameters.max_concurrency,
+                ).value
+                tp_mc, tp_mc_explicit = resolve_tp_int_value(
+                    max_concurrency_schedule,
+                    tp=tp,
+                    tp_sizes=tp_sizes,
+                    default=default_mc,
+                    flag="--max-concurrency",
+                )
+                tp_params = replace(parameters, max_concurrency=tp_mc)
+                tp_explicit = (
+                    (explicit | {"--max-concurrency"})
+                    if tp_mc_explicit
+                    else (explicit - {"--max-concurrency"})
+                )
+                return tp_params, tp_explicit
+
             def _entries_for_tp(tp: int | None, staging_dir: Path | None):
-                if parameters is not None and context is not None:
+                tp_params, tp_explicit = _tp_parameters_and_explicit(tp)
+                if tp_params is not None and context is not None:
                     resolved_world = tp if tp is not None else (args.ranks if multi_host else context.world_size)
                     tp_ctx = replace(
                         context,
+                        root=tp_params,
                         world_size=resolved_world,
                         lcm_shards=tp_lcm_shards,
+                        tp_sizes=tp_sizes,
+                        explicit_flags=tp_explicit,
                     )
-                    entries = parameters.unified_export_entries(
+                    entries = tp_params.unified_export_entries(
                         tp_ctx,
                         kernel_cache=configuration.directory("kernel_cache"),
                         staging_dir=staging_dir,
@@ -416,7 +446,7 @@ def _export_unified(
                 return (
                     UnifiedExportPlanEntry(
                         label=f"tp{tp}",
-                        parameters=parameters,
+                        parameters=tp_params,
                         strip_flags=(),
                         extra_args=(),
                         optional_on_capacity_error=False,
@@ -442,10 +472,15 @@ def _export_unified(
                             if tp is not None
                             else "no export variants declared for unified export"
                         )
+                    _, tp_explicit = _tp_parameters_and_explicit(tp)
                     surviving = 0
                     last_error: FlareError | None = None
                     for entry in entries:
                         job_label = f"tp{tp}-{entry.label}" if (multi_tp and not entry.label.startswith(f"tp{tp}")) else entry.label
+                        entry_explicit = (
+                            (tp_explicit - frozenset(entry.strip_flags))
+                            | flags_from_extra_args(entry.extra_args)
+                        )
                         if multi_host:
                             child_tuning_gpus_arg = None
                         elif multi_tp:
@@ -483,7 +518,7 @@ def _export_unified(
                                     selected=tuple(range(len(tp_gpus))),
                                     parameters=plan_params,
                                     reserve_bytes=configuration.reserve_bytes,
-                                    explicit_flags=explicit,
+                                    explicit_flags=entry_explicit,
                                     lcm_shards=child_lcm_shards,
                                 )
                             else:
@@ -494,7 +529,7 @@ def _export_unified(
                                     gpus=tp_gpus_arg,
                                     parameters=entry.parameters,
                                     tuning_gpus=child_tuning_gpus_arg,
-                                    explicit_flags=explicit,
+                                    explicit_flags=entry_explicit,
                                     lcm_shards=child_lcm_shards,
                                 )
                         except (CapacityError, UsageError) as error:
@@ -559,6 +594,11 @@ def _export_unified(
                         "--_session-parent-pid",
                     }
                     extra_args = list(live_entry.extra_args)
+                    if max_concurrency_schedule is not None and "--max-concurrency" not in strip_flags:
+                        tp_params, tp_explicit = _tp_parameters_and_explicit(tp)
+                        strip_flags.add("--max-concurrency")
+                        if tp_params is not None and "--max-concurrency" in tp_explicit:
+                            extra_args.extend(["--max-concurrency", str(tp_params.max_concurrency)])
                     child_world = (tp if tp is not None else args.ranks) if multi_host else None
                     child_rendezvous: str | None = None
                     child_sock = None
@@ -762,10 +802,25 @@ def export(args) -> int:
     cache = configuration.directory('core_cache')
     destination = getattr(args, 'export_destination', None)
     tp_sizes = _parse_tp_sizes(getattr(args, 'tp', None))
+    max_concurrency_schedule: dict[int, int] | None = None
+    raw_max_concurrency = getattr(args, "max_concurrency", None)
+    if isinstance(raw_max_concurrency, str) and ":" in raw_max_concurrency:
+        from ignition.parameters import parse_tp_int_schedule, validate_tp_int_schedule
+
+        parsed_mc = parse_tp_int_schedule(
+            raw_max_concurrency,
+            flag="--max-concurrency",
+            min_value=1,
+            max_value=model.recipe.parameters.max_concurrency_limit,
+        )
+        assert isinstance(parsed_mc, dict)
+        validate_tp_int_schedule(parsed_mc, tp_sizes=tp_sizes, flag="--max-concurrency")
+        max_concurrency_schedule = parsed_mc
     if destination is None:
         tp_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else None
         parameters = resolve_parameters(
-            model, args, configuration, multi_host=(args.ranks > 1), lcm_shards=tp_lcm_shards,
+            model, args, configuration, multi_host=(args.ranks > 1),
+            lcm_shards=tp_lcm_shards, tp_sizes=tp_sizes,
         )
         context = ParameterContext(
             recipe=model.recipe,
@@ -773,6 +828,7 @@ def export(args) -> int:
             root=parameters,
             defaults=model.recipe.parameters,
             lcm_shards=tp_lcm_shards,
+            tp_sizes=tp_sizes,
             explicit_flags=explicit_flags_from_args(args),
             command="export",
         )
@@ -783,10 +839,12 @@ def export(args) -> int:
             return _export_unified(
                 args, configuration, model, unified_entries,
                 cache=cache, repository=repository, parameters=parameters, context=context,
-                tp_sizes=tp_sizes,
+                tp_sizes=tp_sizes, max_concurrency_schedule=max_concurrency_schedule,
             )
         if len(tp_sizes) == 1:
             requested_tp = tp_sizes[0]
+            if max_concurrency_schedule is not None and requested_tp in max_concurrency_schedule:
+                args.max_concurrency = str(max_concurrency_schedule[requested_tp])
             if args.ranks > 1:
                 if requested_tp != args.ranks:
                     raise UsageError(
