@@ -115,6 +115,22 @@ impl VoiceStore {
         Ok(())
     }
 
+    fn validate_name(name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed != name
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "invalid voice name: must be non-empty and must not contain '/', '\\', or '..'",
+            ));
+        }
+        Ok(())
+    }
+
     fn meta_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
@@ -125,23 +141,11 @@ impl VoiceStore {
 
     pub fn list(&self) -> Vec<VoiceRecord> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return out;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(record) = serde_json::from_slice::<VoiceRecord>(&bytes) {
-                    if self.wav_path(&record.id).is_file() {
-                        out.push(record);
-                    }
-                }
-            }
-        }
+        let mut out: Vec<VoiceRecord> = self
+            .list_unlocked()
+            .into_iter()
+            .filter(|record| self.wav_path(&record.id).is_file())
+            .collect();
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
         out
     }
@@ -222,6 +226,7 @@ impl VoiceStore {
         ref_text: Option<String>,
         audio: &PreparedAudioInput,
     ) -> Result<VoiceRecord> {
+        Self::validate_name(&name)?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let existing = self.list_unlocked();
         if existing.iter().any(|r| r.name == name) {
@@ -284,39 +289,44 @@ impl VoiceStore {
         Ok(record)
     }
 
-    pub fn delete(&self, id_or_name: &str) -> Result<bool> {
-        if id_or_name.is_empty()
-            || id_or_name.contains('/')
-            || id_or_name.contains('\\')
-            || id_or_name.contains("..")
-        {
+    pub fn delete(&self, id_or_name: &str) -> Result<Option<String>> {
+        if id_or_name.contains('/') || id_or_name.contains('\\') || id_or_name.contains("..") {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "invalid voice identifier",
+            ));
+        }
+        let key = id_or_name.trim();
+        if key.is_empty() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 "invalid voice identifier",
             ));
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let target_id = if Self::validate_id(id_or_name).is_ok() {
-            id_or_name.to_owned()
+        let target_id = if Self::validate_id(key).is_ok()
+            && (self.meta_path(key).is_file() || self.wav_path(key).is_file())
+        {
+            key.to_owned()
         } else {
             match self
                 .list_unlocked()
                 .into_iter()
-                .find(|r| r.name == id_or_name)
+                .find(|r| r.name == key)
                 .map(|r| r.id)
             {
                 Some(id) => id,
-                None => return Ok(false),
+                None => return Ok(None),
             }
         };
         let meta_path = self.meta_path(&target_id);
         let wav_path = self.wav_path(&target_id);
         if !meta_path.is_file() && !wav_path.is_file() {
-            return Ok(false);
+            return Ok(None);
         }
         let _ = fs::remove_file(&meta_path);
         let _ = fs::remove_file(&wav_path);
-        Ok(true)
+        Ok(Some(target_id))
     }
 
     fn list_unlocked(&self) -> Vec<VoiceRecord> {
@@ -331,7 +341,9 @@ impl VoiceStore {
             }
             if let Ok(bytes) = fs::read(&path) {
                 if let Ok(record) = serde_json::from_slice::<VoiceRecord>(&bytes) {
-                    out.push(record);
+                    if Self::validate_id(&record.id).is_ok() {
+                        out.push(record);
+                    }
                 }
             }
         }
@@ -510,11 +522,42 @@ fn prepare_reference_audio_pcm(
             "invalid reference audio PCM geometry",
         ));
     }
+    let in_samples = planar.len() / ch_usize;
+    let target_channels = usize::from(speech.audio_input_channels);
+    if target_channels == 0 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "resampled reference audio geometry is invalid",
+        ));
+    }
     let resampled = if channels == speech.audio_input_channels
         && sample_rate == speech.audio_input_sample_rate
     {
+        if in_samples < 16 || in_samples > speech.audio_input_max_samples {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "reference audio length ({in_samples} samples at {} Hz) must be between 16 and {} samples",
+                    speech.audio_input_sample_rate, speech.audio_input_max_samples
+                ),
+            ));
+        }
         planar.to_vec()
     } else {
+        if in_samples == 0
+            || (in_samples as u128).saturating_mul(u128::from(speech.audio_input_sample_rate))
+                > (speech.audio_input_max_samples as u128)
+                    .saturating_add(2)
+                    .saturating_mul(u128::from(sample_rate))
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "reference audio length exceeds maximum {} samples at {} Hz",
+                    speech.audio_input_max_samples, speech.audio_input_sample_rate
+                ),
+            ));
+        }
         tinymp4::resample_planar_f32(
             planar,
             channels,
@@ -529,8 +572,7 @@ fn prepare_reference_audio_pcm(
             )
         })?
     };
-    let target_channels = usize::from(speech.audio_input_channels);
-    if target_channels == 0 || !resampled.len().is_multiple_of(target_channels) {
+    if !resampled.len().is_multiple_of(target_channels) {
         return Err(Error::admission(
             AdmissionError::Invalid,
             "resampled reference audio geometry is invalid",
@@ -791,6 +833,9 @@ pub(super) async fn create_voice(
             "name is required",
         ));
     };
+    if let Err(error) = VoiceStore::validate_name(&name) {
+        return error_response(&error);
+    }
     let Some(wav_bytes) = audio_bytes.filter(|b| !b.is_empty()) else {
         return error_response(&Error::admission(
             AdmissionError::Invalid,
@@ -833,16 +878,16 @@ pub(super) async fn delete_voice(
     let id_for_delete = voice_id.clone();
     let deleted = tokio::task::spawn_blocking(move || store.delete(&id_for_delete)).await;
     match deleted {
-        Ok(Ok(true)) => (
+        Ok(Ok(Some(deleted_id))) => (
             StatusCode::OK,
             Json(json!({
-                "id": voice_id,
+                "id": deleted_id,
                 "object": "audio.voice.deleted",
                 "deleted": true,
             })),
         )
             .into_response(),
-        Ok(Ok(false)) => (
+        Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "error": {
@@ -916,14 +961,11 @@ async fn handle_speech(
     let speech = state.capabilities.speech.as_ref();
     let audio_variant = state
         .capabilities
-        .audio_outputs
-        .iter()
-        .find(|v| v.default_variant)
-        .or_else(|| state.capabilities.audio_outputs.first())
+        .default_streaming_audio_output()
         .ok_or_else(|| {
             Error::admission(
                 AdmissionError::Feature,
-                "no audio output variant declared by this model core",
+                "no streaming audio output variant declared by this model core",
             )
         })?
         .clone();
@@ -1470,12 +1512,151 @@ mod tests {
 
         assert!(store.get("../etc/passwd").is_err());
         assert!(store.delete("voice_../../bad").is_err());
+        assert!(store.insert("bad/name".into(), None, &audio).is_err());
+        assert!(store.insert("bad\\name".into(), None, &audio).is_err());
+        assert!(store.insert("speaker..v2".into(), None, &audio).is_err());
 
-        assert!(store.delete(&record.id).unwrap());
-        assert!(!store.delete(&record.id).unwrap());
+        // Voices whose user-chosen name starts with `voice_` must resolve and delete by name.
+        let prefixed = store
+            .insert("voice_alice".to_owned(), None, &audio)
+            .unwrap();
+        assert_ne!(prefixed.id, "voice_alice");
+        assert_eq!(
+            store.resolve("voice_alice").unwrap().unwrap().0.id,
+            prefixed.id
+        );
+        assert_eq!(
+            store.delete("voice_alice").unwrap().as_deref(),
+            Some(prefixed.id.as_str())
+        );
+        assert!(store.delete("voice_alice").unwrap().is_none());
+
+        // Corrupt/hand-edited JSON with a traversal `record.id` must be ignored by list/resolve/delete.
+        let corrupt = VoiceRecord {
+            id: "../escape".into(),
+            object: "audio.voice".into(),
+            name: "corrupt_target".into(),
+            created_at: 1,
+            sample_rate: 24_000,
+            channels: 1,
+            samples: 64,
+            ref_text: None,
+        };
+        fs::write(
+            dir.join("corrupt.json"),
+            serde_json::to_vec(&corrupt).unwrap(),
+        )
+        .unwrap();
+        assert!(store.list().iter().all(|r| r.name != "corrupt_target"));
+        assert!(store.resolve("corrupt_target").unwrap().is_none());
+        assert!(store.delete("corrupt_target").unwrap().is_none());
+
+        assert_eq!(
+            store.delete(&record.id).unwrap().as_deref(),
+            Some(record.id.as_str())
+        );
+        assert!(store.delete(&record.id).unwrap().is_none());
         assert!(store.list().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_reference_audio_bounds_length_before_resampling() {
+        let speech = SpeechCapabilities {
+            languages: vec![],
+            default_language: String::new(),
+            supports_instructions: false,
+            supports_ref_text: false,
+            voice_cloning: true,
+            audio_input_sample_rate: 24_000,
+            audio_input_channels: 1,
+            audio_input_max_samples: 4_096,
+        };
+        // 50,000 samples at 1 Hz upsampled to 24 kHz would allocate ~4.8 GiB if unbounded.
+        let low_rate = vec![0.1f32; 50_000];
+        let err = prepare_reference_audio_pcm(&speech, 1, 1, &low_rate)
+            .expect_err("low-rate oversized WAV must fail before resampling");
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))));
+
+        // Matching geometry exceeding max_samples is rejected before cloning.
+        let exact_too_long = vec![0.1f32; 4_097];
+        let err = prepare_reference_audio_pcm(&speech, 1, 24_000, &exact_too_long)
+            .expect_err("matching geometry exceeding max_samples must fail");
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))));
+
+        // Valid resampling within bounds succeeds.
+        let ok = prepare_reference_audio_pcm(&speech, 1, 16_000, &vec![0.25f32; 1_000]).unwrap();
+        assert_eq!(ok.sample_rate, 24_000);
+        assert_eq!(ok.channels, 1);
+        assert_eq!(ok.samples_per_channel, 1_500);
+    }
+
+    #[test]
+    fn prompt_cache_salt_separates_raw_and_speech_namespaces_and_chunks_pcm() {
+        let base_prompt = |cache_salt: Option<&str>, audio: Option<PreparedAudioInput>| Prompt {
+            tokens: vec![1, 2, 3],
+            message_boundaries: vec![],
+            data: PromptData {
+                audio_reference: audio,
+                ..Default::default()
+            },
+            conditioned_inputs: vec![],
+            conditioning: vec![],
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            reasoning_cut: None,
+            stop_sequences: vec![],
+            stop_strings: vec![],
+            grammar: None,
+            tml_guard: None,
+            ignore_eos: false,
+            cache_salt: cache_salt.map(str::to_owned),
+            logprobs: false,
+            logprob_token_ids: vec![],
+            prompt_logprobs: false,
+            preserve_message_anchor: false,
+        };
+
+        // Ordinary non-speech salt borrows without allocation.
+        let ordinary = base_prompt(Some("tenant-a"), None);
+        assert!(ordinary.derive_cache_salt().is_none());
+        assert_eq!(
+            ordinary.effective_cache_salt(),
+            Some(std::borrow::Cow::Borrowed("tenant-a"))
+        );
+
+        // Multi-chunk PCM (>1024 f32 samples) hashes deterministically, normalizes -0.0,
+        // and detects differences in later chunks.
+        let mut pcm_a = vec![0.0f32; 2_500];
+        pcm_a[2_000] = 0.25;
+        let mut pcm_neg_zero = pcm_a.clone();
+        pcm_neg_zero[0] = -0.0;
+        let mut pcm_b = pcm_a.clone();
+        pcm_b[2_499] = 0.5;
+        let mk_audio = |planar: Vec<f32>| PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: planar.len(),
+            planar,
+        };
+        let speech_a = base_prompt(None, Some(mk_audio(pcm_a)));
+        let speech_neg = base_prompt(None, Some(mk_audio(pcm_neg_zero)));
+        let speech_b = base_prompt(None, Some(mk_audio(pcm_b)));
+        let salt_a = speech_a.derive_cache_salt().unwrap();
+        assert_eq!(salt_a, speech_neg.derive_cache_salt().unwrap());
+        assert_ne!(salt_a, speech_b.derive_cache_salt().unwrap());
+
+        // Non-speech prompt passing the literal speech salt cannot collide with speech_a.
+        let spoofed = base_prompt(Some(&salt_a), None);
+        let escaped = spoofed.derive_cache_salt().unwrap();
+        assert_ne!(escaped, salt_a);
+        assert!(escaped.starts_with("flare-raw-v1:"));
+
+        // Escaping is injective on raw salts already starting with flare-raw-v1:.
+        let raw_prefixed = base_prompt(Some(&escaped), None);
+        assert_ne!(raw_prefixed.derive_cache_salt().unwrap(), escaped);
     }
 
     #[test]
@@ -2042,6 +2223,12 @@ mod tests {
             .graphs
             .retain(|g| g.kind != GraphOperation::Speculative);
         // Drop PromptPosition bindings since position_dimensions == 0, and attach voice/language/audio bindings.
+        let has_languages = cfg
+            .contract
+            .frontend
+            .speech
+            .as_ref()
+            .is_some_and(|s| !s.languages.is_empty());
         let mut set_default_audio = false;
         for g in &mut cfg.contract.graphs {
             g.inputs.retain(|b| {
@@ -2059,13 +2246,15 @@ mod tests {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
             if g.kind == GraphOperation::Prefill {
-                g.inputs.push(crate::model::testing::binding(
-                    "language_indices",
-                    ValueSource::LanguageIndex,
-                    InputIndexing::SubmissionRow,
-                    0,
-                    -1,
-                ));
+                if has_languages {
+                    g.inputs.push(crate::model::testing::binding(
+                        "language_indices",
+                        ValueSource::LanguageIndex,
+                        InputIndexing::SubmissionRow,
+                        0,
+                        -1,
+                    ));
+                }
                 if voice_cloning {
                     g.inputs.push(crate::model::testing::binding(
                         "audio_feature_slots",
@@ -2233,6 +2422,7 @@ mod tests {
         for (i, g) in manifest.graphs.iter_mut().enumerate() {
             g.handle = i + 1;
         }
+        manifest.bind_audio_outputs(&cfg.contract);
         manifest.validate().unwrap();
         crate::model::catalog::validate(&cfg, &manifest).unwrap();
         (manifest, cfg)
@@ -3130,7 +3320,7 @@ mod tests {
         let store = minimal.state.voice_store.as_ref().unwrap();
         let rec = store
             .insert(
-                "combo_voice".into(),
+                "voice_combo".into(),
                 None,
                 &PreparedAudioInput {
                     sample_rate: 24_000,
@@ -3155,6 +3345,20 @@ mod tests {
         )
         .await;
         assert_eq!(st, 400);
+
+        // Deleting a `voice_`-prefixed user name by name succeeds and reports canonical ID.
+        let (st, _, del_body) = http_call(
+            minimal.addr,
+            "DELETE",
+            "/v1/audio/voices/voice_combo",
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(st, 200);
+        let del_json: serde_json::Value = serde_json::from_slice(&del_body).unwrap();
+        assert_eq!(del_json["id"], rec.id);
+        assert_eq!(del_json["deleted"], true);
         minimal.shutdown();
     }
 }

@@ -1257,11 +1257,22 @@ impl PreparedContract {
                 {
                     return Err("audio_feature_slot belongs only to audio_encode or prefill graphs".into());
                 }
-                if input.source == ValueSource::LanguageIndex
-                    && !text_forward
-                    && !matches!(descriptor.kind, GraphKind::Init | GraphKind::Restore)
-                {
-                    return Err("language_index belongs only to autoregressive graphs".into());
+                if input.source == ValueSource::LanguageIndex {
+                    if !text_forward
+                        && !matches!(descriptor.kind, GraphKind::Init | GraphKind::Restore)
+                    {
+                        return Err("language_index belongs only to autoregressive graphs".into());
+                    }
+                    if !self
+                        .frontend
+                        .speech
+                        .as_ref()
+                        .is_some_and(|speech| !speech.languages.is_empty())
+                    {
+                        return Err(
+                            "language_index requires non-empty frontend.speech.languages".into(),
+                        );
+                    }
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
                 let mut stride = 1;
@@ -1525,8 +1536,8 @@ impl FrontendContract {
         self.validate_for(false)
     }
 
-    fn validate_for(&self, diffusion: bool) -> Result<()> {
-        if (!diffusion && self.assistant_marker.is_empty())
+    fn validate_for(&self, allow_empty_assistant_marker: bool) -> Result<()> {
+        if (!allow_empty_assistant_marker && self.assistant_marker.is_empty())
             || self.message_end_markers.iter().any(String::is_empty)
         {
             return Err("assistant envelope requires nonempty delimiters".into());
@@ -1646,7 +1657,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -2134,7 +2145,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {

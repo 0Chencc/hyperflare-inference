@@ -195,11 +195,13 @@ admission consume `CoreCapabilities` directly. Serving routes for
 ### Autoregressive speech and voice cloning
 
 Autoregressive text-to-speech cores declare `AUDIO_PCM_F32` (`float32 [B, C, S]`,
-positive `rate_hz`) on `DECODE` (or `TERMINAL_PREFILL`/`MIXED`) graphs and write
-each lane's emitted sample count per step (`0..=S`) into `CompletionRecord` word
-7 (`reserved`). Helios validates `0 <= output_samples <= S` on every completed
-step and streams non-empty chunks directly to `/v1/audio/speech` (`wav`, `pcm`,
-and RFC 9639 verbatim `flac` in one-shot, chunked binary, or SSE mode).
+where the leading batch axis `B` is indexed by submission lane row `row` rather
+than physical request slot, with positive `rate_hz`) on `DECODE` (or
+`TERMINAL_PREFILL`/`MIXED`) graphs and write each lane's emitted sample count
+per step (`0..=S`) into `CompletionRecord` word 7 (`reserved`). Helios validates
+`0 <= output_samples <= S` on every completed step and streams non-empty chunks
+directly to `/v1/audio/speech` (`wav`, `pcm`, and RFC 9639 verbatim `flac` in
+one-shot, chunked binary, or SSE mode).
 `FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
 `default_language`, and `supports_instructions`; autoregressive graphs may bind
 `LANGUAGE_INDEX` (`49`). Voice conditioning uses reference audio via

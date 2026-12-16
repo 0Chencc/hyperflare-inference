@@ -964,9 +964,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         let allow_audio_output_samples = self
                             .local
                             .manifest()
-                            .graphs
-                            .get(graph)
-                            .is_some_and(|g| !g.output_bindings.is_empty() && !g.kind.is_diffusion());
+                            .allows_audio_output_samples(graph);
                         let records = super::transport::decode_records_with_options(
                             reader.bytes(completion_bytes)?,
                             fence,

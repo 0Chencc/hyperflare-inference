@@ -432,6 +432,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         queued_upload_module: None,
         peer_copy_graphs: Vec::new(),
         video_outputs: Vec::new(),
+        audio_output_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })
@@ -1065,6 +1066,7 @@ impl NativeServer {
         manifest
             .bind_video_outputs(&bootstrap.model.contract)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        manifest.bind_audio_outputs(&bootstrap.model.contract);
         let server = match py.detach(|| {
             // SAFETY: The prepared owner retains every captured allocation and
             // handle and relinquishes external mutation during native execution.

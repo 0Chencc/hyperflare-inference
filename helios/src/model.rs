@@ -563,17 +563,13 @@ pub fn validate_continuation_prompt_data(
         }
     }
     if let Some(language_index) = data.language_index {
-        let speech = config.contract.frontend.speech.as_ref();
-        let binds_language = config.contract.graphs.iter().any(|g| {
-            g.inputs
-                .iter()
-                .any(|i| i.source == contract::ValueSource::LanguageIndex)
-        });
         let valid = language_index >= 0
-            && match speech.filter(|s| !s.languages.is_empty()) {
-                Some(s) => (language_index as usize) < s.languages.len(),
-                None => binds_language,
-            };
+            && config
+                .contract
+                .frontend
+                .speech
+                .as_ref()
+                .is_some_and(|s| (language_index as usize) < s.languages.len());
         if !valid {
             return Err("prompt language_index violates prepared speech contract".into());
         }

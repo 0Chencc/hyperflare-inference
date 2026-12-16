@@ -3584,7 +3584,7 @@ pub(crate) mod tests {
             offload: None,
             collectives: None,
             async_transfers: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
         };
 
         let iteration_bounds = IterationBounds {

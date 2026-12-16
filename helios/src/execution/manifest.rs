@@ -616,6 +616,9 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
     /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
     pub video_outputs: Vec<VideoOutputBinding>,
+    /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
+    /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
+    pub audio_output_graphs: Vec<usize>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -646,6 +649,36 @@ impl ExecutionManifest {
         self.video_outputs
             .iter()
             .any(|v| v.graph_index == graph_index && v.buffer_name == buffer_name)
+    }
+
+    /// Whether `graph_index` is a non-diffusion graph declaring an `AUDIO_PCM_F32`
+    /// output whose `CompletionRecord` word 7 carries `output_samples`.
+    pub fn allows_audio_output_samples(&self, graph_index: usize) -> bool {
+        self.audio_output_graphs.contains(&graph_index)
+    }
+
+    /// Populate `audio_output_graphs` from non-diffusion `AUDIO_PCM_F32` outputs
+    /// declared in `contract` that are present in execution `output_bindings`.
+    pub fn bind_audio_outputs(&mut self, contract: &crate::model::PreparedContract) {
+        self.audio_output_graphs = self
+            .graphs
+            .iter()
+            .enumerate()
+            .filter_map(|(graph_index, descriptor)| {
+                if descriptor.kind.is_diffusion() || descriptor.output_bindings.is_empty() {
+                    return None;
+                }
+                let semantics = contract.graph(&descriptor.name).ok()?;
+                let has_audio = semantics.outputs.iter().any(|output| {
+                    output.kind == crate::model::contract::OutputKind::AudioPcmF32
+                        && descriptor
+                            .output_bindings
+                            .iter()
+                            .any(|binding| binding.buffer_name == output.buffer)
+                });
+                has_audio.then_some(graph_index)
+            })
+            .collect();
     }
 
     /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.

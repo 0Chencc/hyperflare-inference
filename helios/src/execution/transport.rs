@@ -1911,9 +1911,8 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
-        let graph = &self.manifest.graphs[pending.graph_index];
         let allow_audio_output_samples =
-            !graph.output_bindings.is_empty() && !graph.kind.is_diffusion();
+            self.manifest.allows_audio_output_samples(pending.graph_index);
         // SAFETY: The transfer event covers this frame's records. Its slot cannot
         // be submitted again until poll returns the decoded completion.
         let records = match decode_records_with_options(
@@ -3438,7 +3437,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -3906,6 +3905,7 @@ mod confidence_tests {
                 frames: FRAMES as u32,
                 fps: FPS,
             }],
+            audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,

@@ -410,7 +410,17 @@ impl CoreCapabilities {
     /// Whether this core exposes at least one streaming autoregressive audio output variant
     /// (`/v1/audio/speech`, `/v1/audio/voices`).
     pub fn serves_audio_speech(&self) -> bool {
-        self.produces(Modality::Audio) && self.audio_outputs.iter().any(|v| v.streaming)
+        self.produces(Modality::Audio) && self.default_streaming_audio_output().is_some()
+    }
+
+    /// Default streaming autoregressive `AUDIO_PCM_F32` output variant, if any.
+    pub fn default_streaming_audio_output(&self) -> Option<&AudioOutputVariant> {
+        let mut streaming = self.audio_outputs.iter().filter(|v| v.streaming);
+        let first = streaming.next()?;
+        if first.default_variant {
+            return Some(first);
+        }
+        streaming.find(|v| v.default_variant).or(Some(first))
     }
 
     /// Verify every `VIDEO_NV12_U8` variant has a unique
@@ -562,7 +572,7 @@ mod tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,

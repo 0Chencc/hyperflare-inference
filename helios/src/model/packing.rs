@@ -568,17 +568,24 @@ impl Inputs {
                     if input.elements < expected_elements {
                         return Err("audio_tensor buffer is smaller than prepared audio_input".into());
                     }
-                    // Write planar [C, S_max] with zero-padded tail per channel.
-                    let mut padded = vec![0.0f32; expected_elements];
-                    for ch in 0..channels {
-                        let src_start = ch * audio.samples_per_channel;
-                        let dst_start = ch * max_samples;
-                        padded[dst_start..dst_start + audio.samples_per_channel]
-                            .copy_from_slice(
-                                &audio.planar[src_start..src_start + audio.samples_per_channel],
-                            );
-                    }
-                    write_floats(staging, input, 0, &padded)
+                    // Write planar [C, S_max] with zero-padded tail per channel directly into staging.
+                    let tail_bytes = (max_samples - audio.samples_per_channel)
+                        .checked_mul(input.dtype.size())
+                        .ok_or("audio_tensor byte count overflow")?;
+                    let samples_per_channel = audio.samples_per_channel;
+                    let planar = &audio.planar;
+                    staging.put(
+                        &input.binding.buffer,
+                        0,
+                        (0..channels).flat_map(move |ch| {
+                            let start = ch * samples_per_channel;
+                            planar[start..start + samples_per_channel]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .chain(std::iter::repeat_n(0u8, tail_bytes))
+                        }),
+                    );
+                    Ok(())
                 }
                 _ => Err("invalid audio_encode graph value source".into()),
             }

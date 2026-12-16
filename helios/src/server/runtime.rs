@@ -70,8 +70,12 @@ pub struct ReasoningCut {
     pub output: Option<crate::output::OutputConfig>,
 }
 
-fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
+const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
+const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
+
+fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
+    let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.tokens.hash(&mut hasher);
     prompt.conditioning.len().hash(&mut hasher);
@@ -89,7 +93,7 @@ fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
         };
         bits.hash(&mut hasher);
     }
-    prompt.effective_cache_salt().as_deref().hash(&mut hasher);
+    incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -98,13 +102,20 @@ impl Prompt {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
     }
 
-    /// Domain-separated prefix-cache salt isolating speech requests that differ
-    /// in language or reference audio (including across GPU and host prefix
-    /// caches and intra-batch fanout). Returns the raw caller salt when no
-    /// speech conditioning fields are set.
-    pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
+    /// Precomputes an owned, namespace-separated cache salt when speech
+    /// conditioning fields are set or when a raw caller `cache_salt` collides
+    /// with a reserved namespace prefix. Returns `None` for ordinary non-speech
+    /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
+    /// without allocating.
+    pub(crate) fn derive_cache_salt(&self) -> Option<String> {
         if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
-            return self.cache_salt().map(std::borrow::Cow::Borrowed);
+            return self
+                .cache_salt()
+                .filter(|salt| {
+                    salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
+                        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+                })
+                .map(|salt| format!("{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"));
         }
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -131,27 +142,41 @@ impl Prompt {
                 hasher.update([audio.channels]);
                 hasher.update((audio.samples_per_channel as u64).to_le_bytes());
                 hasher.update((audio.planar.len() as u64).to_le_bytes());
-                for &sample in &audio.planar {
-                    let bits = if sample == 0.0 {
-                        0.0f32.to_bits()
-                    } else if sample.is_nan() {
-                        f32::NAN.to_bits()
-                    } else {
-                        sample.to_bits()
-                    };
-                    hasher.update(bits.to_le_bytes());
+                let mut chunk = [0u8; 4096];
+                for samples in audio.planar.chunks(chunk.len() / 4) {
+                    let mut offset = 0usize;
+                    for &sample in samples {
+                        let bits = if sample == 0.0 {
+                            0.0f32.to_bits()
+                        } else if sample.is_nan() {
+                            f32::NAN.to_bits()
+                        } else {
+                            sample.to_bits()
+                        };
+                        chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                        offset += 4;
+                    }
+                    hasher.update(&chunk[..offset]);
                 }
             }
             None => hasher.update([0u8]),
         }
         let digest = hasher.finalize();
-        let mut out = String::with_capacity("flare-speech-v1:".len() + 64);
-        out.push_str("flare-speech-v1:");
+        let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
+        out.push_str(SPEECH_CACHE_SALT_PREFIX);
         for byte in digest {
             use std::fmt::Write as _;
             let _ = write!(&mut out, "{byte:02x}");
         }
-        Some(std::borrow::Cow::Owned(out))
+        Some(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.derive_cache_salt() {
+            Some(derived) => Some(std::borrow::Cow::Owned(derived)),
+            None => self.cache_salt().map(std::borrow::Cow::Borrowed),
+        }
     }
 
     fn output_event_capacity(
@@ -526,6 +551,9 @@ struct Incoming {
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
+    /// Precomputed speech or namespace-escaped prefix-cache salt derived off the
+    /// worker thread in `enqueue_many`. `None` falls back to `prompt.cache_salt()`.
+    derived_cache_salt: Option<String>,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
@@ -747,6 +775,12 @@ impl Incoming {
         timings.offered_drafts = timings.offered_drafts.saturating_add(offered);
         timings.accepted_drafts = timings.accepted_drafts.saturating_add(accepted);
         self.timings.set(timings);
+    }
+
+    fn effective_cache_salt(&self) -> Option<&str> {
+        self.derived_cache_salt
+            .as_deref()
+            .or_else(|| self.prompt.cache_salt())
     }
 
     fn is_cancelled(&self) -> bool {
@@ -2404,6 +2438,7 @@ impl ModelRuntime {
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
+            let derived_cache_salt = prompt.derive_cache_salt();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -2411,6 +2446,7 @@ impl ModelRuntime {
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
                 prompt_scored: 0,
                 prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -3675,7 +3711,7 @@ impl<'a> Worker<'a> {
             if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
                 continue;
             }
-            let hash = fanout_prompt_hash(&requests[i].prompt);
+            let hash = fanout_prompt_hash(&requests[i]);
             let bucket = leaders.entry(hash).or_default();
             if !requests[i].prompt.prompt_logprobs
                 && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
@@ -3683,8 +3719,7 @@ impl<'a> Worker<'a> {
                     leader.prompt.tokens == requests[i].prompt.tokens
                         && leader.prompt.conditioning == requests[i].prompt.conditioning
                         && leader.prompt.core_parameters == requests[i].prompt.core_parameters
-                        && leader.prompt.effective_cache_salt()
-                            == requests[i].prompt.effective_cache_salt()
+                        && leader.effective_cache_salt() == requests[i].effective_cache_salt()
                         && leader.prompt.data.language_index
                             == requests[i].prompt.data.language_index
                         && leader.prompt.data.audio_reference.as_ref().map(|a| {
@@ -4135,11 +4170,13 @@ impl<'a> Worker<'a> {
             > = migrate_cb.as_mut().map(|cb| {
                 cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
             });
-            let effective_cache_salt = incoming.prompt.effective_cache_salt();
+            let effective_cache_salt = incoming
+                .derived_cache_salt
+                .as_deref()
+                .or_else(|| incoming.prompt.cache_salt());
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
-                let cache_salt = effective_cache_salt.as_deref();
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
@@ -4148,7 +4185,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
-                        cache_salt,
+                        cache_salt: effective_cache_salt,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -4165,7 +4202,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
-                    effective_cache_salt.as_deref(),
+                    effective_cache_salt,
                     checkpoint_accounting,
                     migrate,
                 )
@@ -6794,11 +6831,11 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let cache_salt = incoming.prompt.effective_cache_salt();
+        let cache_salt = incoming.effective_cache_salt();
         let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
             &incoming.spec(),
             &incoming.prompt.core_parameters,
-            cache_salt.as_deref(),
+            cache_salt,
         ) else {
             return false;
         };
@@ -7610,6 +7647,7 @@ mod tests {
                 tml_guard: None,
                 preserve_message_anchor: false,
             },
+            derived_cache_salt: None,
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
@@ -8797,7 +8835,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

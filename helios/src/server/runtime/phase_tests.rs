@@ -257,12 +257,14 @@ impl Fixture {
         let failure = Arc::new(Mutex::new(None));
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
         let prompt = Self::prompt_for(tokens, limit, data);
+        let derived_cache_salt = prompt.derive_cache_salt();
         (
             Incoming {
                 _capacity: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),

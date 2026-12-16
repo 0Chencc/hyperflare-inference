@@ -209,7 +209,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
     }
 }
 
@@ -2162,4 +2162,86 @@ fn decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sa
     assert_eq!(make_row(1, 64).validate_audio_output_samples(64).unwrap(), 64);
     assert!(make_row(1, 65).validate_audio_output_samples(64).is_err());
     assert!(make_row(1, -1).validate_audio_output_samples(64).is_err());
+}
+
+#[test]
+fn bind_audio_outputs_scopes_allows_audio_output_samples_strictly_to_ar_audio_graphs() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let mut m = manifest();
+    // Graph 0: non-diffusion decode with AUDIO_PCM_F32 output binding.
+    m.graphs[0].name = "ar_audio_decode".into();
+    m.graphs[0].kind = GraphKind::Decode;
+    m.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "ar_audio".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 1: non-diffusion decode with non-audio ImageRgbU8 bulk output binding.
+    let mut non_audio_ar = m.graphs[0].clone();
+    non_audio_ar.name = "ar_image_decode".into();
+    non_audio_ar.output_bindings = vec![OutputReadback {
+        buffer_name: "ar_rgb".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 2: diffusion decode with AUDIO_PCM_F32 output binding.
+    let mut diffusion_audio = m.graphs[0].clone();
+    diffusion_audio.name = "diff_audio_decode".into();
+    diffusion_audio.kind = GraphKind::DiffusionDecode;
+    diffusion_audio.output_bindings = vec![OutputReadback {
+        buffer_name: "diff_audio".into(),
+        rank_zero_only: true,
+    }];
+    m.graphs = vec![m.graphs[0].clone(), non_audio_ar, diffusion_audio];
+
+    let mut contract = crate::model::testing::metadata();
+    let mk_graph = |name: &str, kind: GraphOperation, output: OutputBinding| GraphContract {
+        graph: name.into(),
+        kind,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs: vec![output],
+    };
+    contract.graphs = vec![
+        mk_graph(
+            "ar_audio_decode",
+            GraphOperation::Decode,
+            OutputBinding {
+                buffer: "ar_audio".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: true,
+            },
+        ),
+        mk_graph(
+            "ar_image_decode",
+            GraphOperation::Decode,
+            OutputBinding {
+                buffer: "ar_rgb".into(),
+                kind: OutputKind::ImageRgbU8,
+                rate_hz: 0,
+                default_variant: false,
+            },
+        ),
+        mk_graph(
+            "diff_audio_decode",
+            GraphOperation::DiffusionDecode,
+            OutputBinding {
+                buffer: "diff_audio".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            },
+        ),
+    ];
+
+    m.bind_audio_outputs(&contract);
+    assert!(m.allows_audio_output_samples(0));
+    assert!(!m.allows_audio_output_samples(1));
+    assert!(!m.allows_audio_output_samples(2));
+    assert!(!m.allows_audio_output_samples(99));
 }
