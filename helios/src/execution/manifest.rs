@@ -679,6 +679,15 @@ impl ExecutionManifest {
                         ),
                     ));
                 }
+                if descriptor.batch_capacity != 1 {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "VIDEO_NV12_U8 output {:?} in graph {} requires batch_capacity == 1, got {}",
+                            output.buffer, descriptor.name, descriptor.batch_capacity
+                        ),
+                    ));
+                }
                 let buffer = self.buffer(&output.buffer)?;
                 output.kind.validate_buffer_layout(
                     descriptor.batch_capacity,
@@ -1159,6 +1168,15 @@ impl ExecutionManifest {
                     format!(
                         "video output {:?} in graph {} must declare rank_zero_only = true",
                         video.buffer_name, graph.name
+                    ),
+                ));
+            }
+            if graph.batch_capacity != 1 {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} in graph {} requires batch_capacity == 1, got {}",
+                        video.buffer_name, graph.name, graph.batch_capacity
                     ),
                 ));
             }
