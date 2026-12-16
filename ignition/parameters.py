@@ -104,6 +104,7 @@ class ParamSpec:
     help_extra: Callable[[Any, ParameterContext], str | None] | None = None
     status_label: Callable[[Any], str | None] | None = None
     multi_host_only: bool = False
+    tp_schedule: bool = False
     in_dict: bool = True
     dict_key: str | None = None
 
@@ -154,20 +155,41 @@ class UnifiedExportVariant:
     optional_on_capacity_error: bool = False
 
 
-def flags_from_extra_args(extra_args: Sequence[str]) -> frozenset[str]:
+def flags_from_extra_args(
+    extra_args: Sequence[str],
+    *,
+    arities: Mapping[str, OptionArity] | None = None,
+) -> frozenset[str]:
     """Return `--flag` names introduced by child `extra_args` tokens."""
     flags: set[str] = set()
-    for token in extra_args:
+    i = 0
+    n = len(extra_args)
+    while i < n:
+        token = extra_args[i]
         if token == "--":
             break
         if token.startswith("--"):
-            flag, _, _ = token.partition("=")
+            flag, eq, _ = token.partition("=")
             flags.add(flag)
+            arity = arities.get(flag) if arities is not None else None
+            if eq:
+                i += 1
+            elif arity is not None and arity.min_args > 0:
+                i += 1 + arity.min_args
+            elif arity is not None and arity.max_args == 1 and arity.optional_choices is not None:
+                if i + 1 < n and not extra_args[i + 1].startswith("-") and extra_args[i + 1] in arity.optional_choices:
+                    i += 2
+                else:
+                    i += 1
+            else:
+                i += 1
+            continue
+        i += 1
     return frozenset(flags)
 
 
-def _parse_max_concurrency_arg(raw: str) -> int | str:
-    """Convert scalar `--max-concurrency N` to int while preserving `TP:N,...` schedules."""
+def _parse_tp_int_schedule_arg(raw: str) -> int | str:
+    """Convert scalar integer flags to int while preserving `TP:N,...` schedules."""
     if ":" in raw:
         return raw
     try:
@@ -438,6 +460,10 @@ def _format_help(group: ParameterGroup, dc_field, spec: ParamSpec, context: Para
         else:
             details.append(f"default: {default_value}")
 
+    if spec.tp_schedule and context.command == "export":
+        metavar = spec.metavar or "N"
+        details.append(f"or TP:{metavar},... per-TP schedule with --tp")
+
     if spec.help_extra is not None:
         extra = spec.help_extra(group, context)
         if extra:
@@ -524,9 +550,10 @@ class ParameterGroup:
                     "default": None,
                     "help": help_text,
                 }
-                if flag == "--max-concurrency" and context.command == "export":
-                    kwargs["type"] = _parse_max_concurrency_arg
-                    kwargs["metavar"] = "N|TP:N,..."
+                if spec.tp_schedule and context.command == "export":
+                    metavar = spec.metavar or "N"
+                    kwargs["type"] = _parse_tp_int_schedule_arg
+                    kwargs["metavar"] = f"{metavar}|TP:{metavar},..."
                 else:
                     if vtype is not str:
                         kwargs["type"] = vtype
@@ -591,9 +618,48 @@ class ParameterGroup:
             given.extend(subgroup.explicit_speculation_flags(args, context))
         return given
 
-    def _resolve_fields(self, args: Any, configuration: Any, alias: str,
-                        context: ParameterContext) -> dict[str, Any]:
+    def _resolve_tp_schedule_value(
+        self,
+        dc_field,
+        spec: ParamSpec,
+        raw: str,
+        configuration: Any,
+        alias: str,
+        default_value: Any,
+        context: ParameterContext,
+    ) -> tuple[int, bool | None]:
+        flag = _flag_name(dc_field, spec) or f"--{dc_field.name.replace('_', '-')}"
+        min_val = _resolved_min(self, spec)
+        max_val = _resolved_max(self, spec, context)
+        parsed = parse_tp_int_schedule(
+            raw,
+            flag=flag,
+            min_value=int(min_val) if min_val is not None else 1,
+            max_value=int(max_val) if max_val is not None else None,
+        )
+        if not isinstance(parsed, dict):
+            return parsed, None
+        if context.command != "export":
+            raise UsageError(
+                f"{flag} per-TP mapping is supported by ignition export with --tp only"
+            )
+        validate_tp_int_schedule(parsed, tp_sizes=context.tp_sizes, flag=flag)
+        target_tp = (
+            context.world_size
+            if context.world_size is not None
+            else (context.tp_sizes[0] if len(context.tp_sizes) == 1 else None)
+        )
+        if target_tp is not None and target_tp in parsed:
+            return parsed[target_tp], True
+        if configuration is not None and spec.model_config_key is not None:
+            return configuration.max_concurrency(alias, default_value).value, False
+        return default_value, False
+
+    def _resolve_fields_with_explicit(
+        self, args: Any, configuration: Any, alias: str, context: ParameterContext,
+    ) -> tuple[dict[str, Any], frozenset[str]]:
         updates: dict[str, Any] = {}
+        explicit_flags = set(context.explicit_flags)
         for dc_field, spec in self._param_fields():
             if not spec.cli:
                 continue
@@ -615,35 +681,16 @@ class ParameterGroup:
                     value = bool(raw)
                 elif spec.native_value is not None and raw == spec.native_value:
                     value = None
-                elif dc_field.name == "max_concurrency" and isinstance(raw, str):
-                    max_limit = getattr(self, "max_concurrency_limit", None)
-                    parsed_mc = parse_tp_int_schedule(
-                        raw,
-                        flag="--max-concurrency",
-                        min_value=spec.min_value if spec.min_value is not None else 1,
-                        max_value=max_limit,
+                elif spec.tp_schedule and isinstance(raw, str):
+                    value, matched_tp = self._resolve_tp_schedule_value(
+                        dc_field, spec, raw, configuration, alias, default_value, context,
                     )
-                    if isinstance(parsed_mc, dict):
-                        if context.command != "export":
-                            raise UsageError(
-                                "--max-concurrency per-TP mapping is supported by ignition export with --tp only"
-                            )
-                        validate_tp_int_schedule(
-                            parsed_mc, tp_sizes=context.tp_sizes, flag="--max-concurrency",
-                        )
-                        target_tp = (
-                            context.world_size
-                            if context.world_size is not None
-                            else (context.tp_sizes[0] if len(context.tp_sizes) == 1 else None)
-                        )
-                        if target_tp is not None and target_tp in parsed_mc:
-                            value = parsed_mc[target_tp]
-                        elif configuration is not None and spec.model_config_key is not None:
-                            value = configuration.max_concurrency(alias, default_value).value
+                    flag = _flag_name(dc_field, spec)
+                    if flag is not None and matched_tp is not None:
+                        if matched_tp:
+                            explicit_flags.add(flag)
                         else:
-                            value = default_value
-                    else:
-                        value = parsed_mc
+                            explicit_flags.discard(flag)
                 else:
                     value = raw
                 updates[dc_field.name] = value
@@ -654,6 +701,11 @@ class ParameterGroup:
                 setting = configuration.get(spec.config_key)
                 if setting.source != "default":
                     updates[dc_field.name] = setting.value
+        return updates, frozenset(explicit_flags)
+
+    def _resolve_fields(self, args: Any, configuration: Any, alias: str,
+                        context: ParameterContext) -> dict[str, Any]:
+        updates, _ = self._resolve_fields_with_explicit(args, configuration, alias, context)
         return updates
 
     def resolve(self, args: Any, configuration: Any, alias: str,
@@ -1531,6 +1583,7 @@ class RecipeParameters(ParameterGroup):
         min_value=1,
         max_attr="max_concurrency_limit",
         model_config_key="max_concurrency",
+        tp_schedule=True,
         scope=ParameterScope.DEPLOYMENT,
         repro_always=True,
         bare_default_label="defaults.max_concurrency, else see MODEL --help",
@@ -1624,8 +1677,9 @@ class RecipeParameters(ParameterGroup):
     prompt_logprobs: PromptLogprobsParameters | None = None
     mixed_prefill: MixedPrefillParameters | None = None
 
-    def resolve(self, args: Any, configuration: Any, alias: str,
-                context: ParameterContext) -> RecipeParameters:
+    def _resolve_with_explicit(
+        self, args: Any, configuration: Any, alias: str, context: ParameterContext,
+    ) -> tuple[RecipeParameters, frozenset[str]]:
         explicit = explicit_flags_from_args(args)
         ctx = replace(context, root=self, defaults=self, explicit_flags=explicit)
 
@@ -1637,7 +1691,7 @@ class RecipeParameters(ParameterGroup):
             if given:
                 raise UsageError(f"--no-mtp disables speculation; {', '.join(given)} cannot accompany it")
 
-        updates = self._resolve_fields(args, configuration, alias, ctx)
+        updates, effective_explicit = self._resolve_fields_with_explicit(args, configuration, alias, ctx)
         if configuration is not None:
             updates["reserve_bytes"] = configuration.reserve_bytes
         if "compile_workers" in updates and updates["compile_workers"] == 0:
@@ -1646,7 +1700,7 @@ class RecipeParameters(ParameterGroup):
             updates["compile_workers"] = None
 
         preliminary = replace(self, **updates) if updates else self
-        sub_ctx = replace(ctx, root=preliminary)
+        sub_ctx = replace(ctx, root=preliminary, explicit_flags=effective_explicit)
 
         for dc_field, subgroup in self._subgroups():
             if dc_field.name == "speculation" and no_mtp:
@@ -1659,6 +1713,11 @@ class RecipeParameters(ParameterGroup):
             resolved = resolved.without_speculation()
         for _, subgroup in resolved._subgroups():
             resolved = subgroup.adjust_resolved(resolved, sub_ctx)
+        return resolved, effective_explicit
+
+    def resolve(self, args: Any, configuration: Any, alias: str,
+                context: ParameterContext) -> RecipeParameters:
+        resolved, _ = self._resolve_with_explicit(args, configuration, alias, context)
         return resolved
 
     def without_speculation(self) -> RecipeParameters:
@@ -1856,6 +1915,7 @@ class RecipeParameters(ParameterGroup):
     ) -> tuple[Any, ...] | None:
         """Return ordered child deployment entries, including optionality on capacity errors."""
         ctx = replace(context, root=self)
+        base_arities = self.option_arities(ctx, include_multi_host=True)
         for dc_field, subgroup in self._subgroups():
             variants = subgroup.unified_export_variants(
                 ctx, kernel_cache=kernel_cache, staging_dir=staging_dir,
@@ -1872,7 +1932,14 @@ class RecipeParameters(ParameterGroup):
                     else:
                         label, child_group, strip_flags, extra_args = variant
                         optional = False
-                    child_explicit = (ctx.explicit_flags - frozenset(strip_flags)) | flags_from_extra_args(extra_args)
+                    variant_arities = {
+                        **base_arities,
+                        **child_group.option_arities(ctx, include_multi_host=True),
+                    }
+                    child_explicit = (
+                        (ctx.explicit_flags - frozenset(strip_flags))
+                        | flags_from_extra_args(extra_args, arities=variant_arities)
+                    )
                     child_ctx = replace(ctx, explicit_flags=child_explicit)
                     child_params = child_group.adjust_resolved(
                         replace(self, **{dc_field.name: child_group}), child_ctx,
