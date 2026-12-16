@@ -651,14 +651,16 @@ impl ExecutionManifest {
             .any(|v| v.graph_index == graph_index && v.buffer_name == buffer_name)
     }
 
-    /// Whether `graph_index` is a non-diffusion graph declaring an `AUDIO_PCM_F32`
-    /// output whose `CompletionRecord` word 7 carries `output_samples`.
+    /// Whether `graph_index` is a non-diffusion graph declaring a standalone `AUDIO_PCM_F32`
+    /// output (not co-emitted with `VIDEO_NV12_U8`) whose `CompletionRecord` word 7 carries
+    /// `output_samples`.
     pub fn allows_audio_output_samples(&self, graph_index: usize) -> bool {
         self.audio_output_graphs.contains(&graph_index)
     }
 
-    /// Populate `audio_output_graphs` from non-diffusion `AUDIO_PCM_F32` outputs
-    /// declared in `contract` that are present in execution `output_bindings`.
+    /// Populate `audio_output_graphs` from non-diffusion graphs declaring a standalone
+    /// `AUDIO_PCM_F32` output in `contract` (excluding co-emitted `VIDEO_NV12_U8` graphs)
+    /// that is present in execution `output_bindings`.
     pub fn bind_audio_outputs(&mut self, contract: &crate::model::PreparedContract) {
         self.audio_output_graphs = self
             .graphs
@@ -669,14 +671,12 @@ impl ExecutionManifest {
                     return None;
                 }
                 let semantics = contract.graph(&descriptor.name).ok()?;
-                let has_audio = semantics.outputs.iter().any(|output| {
-                    output.kind == crate::model::contract::OutputKind::AudioPcmF32
-                        && descriptor
-                            .output_bindings
-                            .iter()
-                            .any(|binding| binding.buffer_name == output.buffer)
-                });
-                has_audio.then_some(graph_index)
+                let audio = semantics.standalone_ar_audio_output()?;
+                descriptor
+                    .output_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == audio.buffer)
+                    .then_some(graph_index)
             })
             .collect();
     }

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    HttpState, ServingRuntime, http,
+    HttpState, ServingRuntime,
     protocol::Protocol,
     runtime::{GenerationEvent, ModelRuntime, Prompt},
 };
@@ -683,7 +683,7 @@ fn decode_base64_audio(raw: &str) -> Result<Vec<u8>> {
 }
 
 fn error_response(error: &Error) -> Response {
-    http::error(Protocol::Chat, super::status(error), error.to_string())
+    (super::status(error), Json(Protocol::Chat.failure(error))).into_response()
 }
 
 /// `GET /v1/audio/voices`
@@ -1682,32 +1682,53 @@ mod tests {
         assert!(StreamFormat::parse(Some("bogus")).is_err());
     }
 
-    #[test]
-    fn error_response_uses_shared_server_status_codes() {
-        assert_eq!(
-            error_response(&Error::admission(AdmissionError::Unavailable, "sleeping")).status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            error_response(&Error::admission(AdmissionError::Capacity, "full")).status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            error_response(&Error::admission(AdmissionError::Conflict, "busy")).status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            error_response(&Error::admission(AdmissionError::Invalid, "bad")).status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            error_response(&Error::admission(AdmissionError::Feature, "unsupported")).status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            error_response(&Error::from("internal failure")).status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+    #[tokio::test]
+    async fn error_response_uses_shared_server_status_codes() {
+        for (error, expected_status, expected_code) in [
+            (
+                Error::admission(AdmissionError::Unavailable, "sleeping"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_unavailable",
+            ),
+            (
+                Error::admission(AdmissionError::Capacity, "full"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "capacity_exhausted",
+            ),
+            (
+                Error::admission(AdmissionError::Conflict, "busy"),
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                Error::admission(AdmissionError::Context, "too long"),
+                StatusCode::BAD_REQUEST,
+                "context_length_exceeded",
+            ),
+            (
+                Error::admission(AdmissionError::Invalid, "bad"),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                Error::admission(AdmissionError::Feature, "unsupported"),
+                StatusCode::BAD_REQUEST,
+                "unsupported_feature",
+            ),
+            (
+                Error::from("internal failure"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+            ),
+        ] {
+            let response = error_response(&error);
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], expected_code);
+        }
     }
 
     #[test]
@@ -3220,20 +3241,47 @@ mod tests {
         let wav_b64 =
             base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.4));
 
-        for bad_payload in [
-            json!({ "input": "hi" }), // missing ref_audio / voice on voice-cloning core
-            json!({ "input": "hi", "ref_audio": wav_b64, "response_format": "mp3" }),
-            json!({ "model": "wrong", "input": "hi", "ref_audio": wav_b64 }),
-            json!({ "input": "   ", "ref_audio": wav_b64 }),
-            json!({ "input": "hi", "ref_audio": wav_b64, "max_tokens": 0 }),
-            json!({ "input": "hi", "voice": "unknown_voice" }),
-            json!({ "input": "hi", "ref_audio": wav_b64, "language": "klingon" }),
-            json!({ "input": "hi", "ref_audio": wav_b64, "instructions": "whisper" }),
-            json!({ "input": "hi", "ref_audio": wav_b64, "speed": 1.5 }),
-            json!({ "input": "hi", "ref_audio": wav_b64, "ref_text": "unsupported" }),
+        for (bad_payload, expected_code) in [
+            (json!({ "input": "hi" }), "invalid_request"), // missing ref_audio / voice on voice-cloning core
+            (
+                json!({ "input": "hi", "ref_audio": wav_b64, "response_format": "mp3" }),
+                "unsupported_feature",
+            ),
+            (
+                json!({ "model": "wrong", "input": "hi", "ref_audio": wav_b64 }),
+                "invalid_request",
+            ),
+            (
+                json!({ "input": "   ", "ref_audio": wav_b64 }),
+                "invalid_request",
+            ),
+            (
+                json!({ "input": "hi", "ref_audio": wav_b64, "max_tokens": 0 }),
+                "invalid_request",
+            ),
+            (
+                json!({ "input": "hi", "voice": "unknown_voice" }),
+                "invalid_request",
+            ),
+            (
+                json!({ "input": "hi", "ref_audio": wav_b64, "language": "klingon" }),
+                "unsupported_feature",
+            ),
+            (
+                json!({ "input": "hi", "ref_audio": wav_b64, "instructions": "whisper" }),
+                "unsupported_feature",
+            ),
+            (
+                json!({ "input": "hi", "ref_audio": wav_b64, "speed": 1.5 }),
+                "unsupported_feature",
+            ),
+            (
+                json!({ "input": "hi", "ref_audio": wav_b64, "ref_text": "unsupported" }),
+                "unsupported_feature",
+            ),
         ] {
             let body = serde_json::to_vec(&bad_payload).unwrap();
-            let (st, _, _) = http_call(
+            let (st, _, resp_body) = http_call(
                 minimal.addr,
                 "POST",
                 "/v1/audio/speech",
@@ -3242,6 +3290,11 @@ mod tests {
             )
             .await;
             assert_eq!(st, 400, "expected 400 for payload {bad_payload}");
+            let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+            assert_eq!(
+                parsed["error"]["code"], expected_code,
+                "unexpected error.code for payload {bad_payload}"
+            );
         }
 
         // Empty ref_text ("") is normalized to absent and accepted even when supports_ref_text == false.

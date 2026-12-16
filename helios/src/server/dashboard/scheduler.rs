@@ -166,6 +166,7 @@ impl SchedulerView {
                             | GraphKind::Decode
                             | GraphKind::Speculative
                             | GraphKind::Vision
+                            | GraphKind::AudioEncode
                     )
                 };
                 if model_work(graph.kind) || !bins[column].is_some_and(model_work) {

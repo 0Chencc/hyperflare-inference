@@ -368,6 +368,17 @@ drain (`!error.is_drained()`), the executor is poisoned and `close()` reports
 `Shutdown { drained: false, .. }` while retaining `NvencLibrary` and CUDA
 resources until process exit.
 
+When a non-diffusion graph declares a standalone `AUDIO_PCM_F32` output in
+`ModelContract` (without a co-declared `VIDEO_NV12_U8` output) and lists that
+buffer in its execution `output_bindings`, `ExecutionManifest::bind_audio_outputs`
+records its `graph_index` in `ExecutionManifest.audio_output_graphs`. Callers
+constructing an executor from a `ModelContract` invoke `bind_audio_outputs`
+before execution so transport completion decoding accepts non-negative
+`output_samples` in completion record field 7 for active lanes (`status` `1` or
+`2`) on those graphs (`ExecutionManifest::allows_audio_output_samples`) while
+continuing to reject nonzero field 7 on all other graphs and on inactive or
+error lanes.
+
 On a multi-rank deployment (`world_size > 1`), a binding with
 `rank_zero_only = false` is copied on every rank, and rank zero verifies the
 copies against each other before publishing the frame. `ThreadedExecutor`
@@ -445,9 +456,10 @@ request generation (`<= INT64_MAX`), (1) submission sequence, (2) consumed-token
 count, (3) generated-token count, (4) sampled token ID or `-1`, (5) status (`0`
 inactive, `1` running, `2` finished, `3` error), (6) error code (`0` on
 success), and (7) `output_samples` for active lanes (`status` `1` or `2`) on
-non-diffusion graphs declaring `AUDIO_PCM_F32` (in `0..=max_samples_per_step`),
-or `0` on all other graphs and inactive/error lanes. Indices `8` through
-`15 + T` carry:
+non-diffusion graphs declaring a standalone `AUDIO_PCM_F32` output without
+`VIDEO_NV12_U8` (recorded in `ExecutionManifest.audio_output_graphs`, in
+`0..=max_samples_per_step`), or `0` on all other graphs and inactive/error
+lanes. Indices `8` through `15 + T` carry:
 
 | Index | Meaning |
 |---|---|

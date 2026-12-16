@@ -2405,12 +2405,12 @@ impl ModelRuntime {
         );
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
-        let has_audio_output = self.config.contract.graphs.iter().any(|g| {
-            !g.kind.is_diffusion()
-                && g.outputs
-                    .iter()
-                    .any(|o| o.kind == crate::model::contract::OutputKind::AudioPcmF32)
-        });
+        let has_audio_output = self
+            .config
+            .contract
+            .graphs
+            .iter()
+            .any(crate::model::contract::GraphContract::has_standalone_ar_audio_output);
         for prompt in prompts {
             prompt
                 .sampling

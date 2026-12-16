@@ -325,7 +325,8 @@ impl CoreCapabilities {
                         sample_rate: audio.sample_rate,
                         channels: audio.channels,
                         max_samples_per_step: audio.samples_per_channel,
-                        streaming: semantics.kind.is_text_forward(),
+                        streaming: semantics.has_standalone_ar_audio_output()
+                            && semantics.kind.is_text_forward(),
                         default_variant,
                     });
                 }

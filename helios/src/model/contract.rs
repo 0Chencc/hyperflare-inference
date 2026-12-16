@@ -660,6 +660,30 @@ pub struct GraphContract {
     pub outputs: Vec<OutputBinding>,
 }
 
+impl GraphContract {
+    /// Returns the `AUDIO_PCM_F32` output binding when this non-diffusion graph emits
+    /// standalone autoregressive audio (not co-emitted alongside `VIDEO_NV12_U8`).
+    pub fn standalone_ar_audio_output(&self) -> Option<&OutputBinding> {
+        if self.kind.is_diffusion()
+            || self
+                .outputs
+                .iter()
+                .any(|output| output.kind == OutputKind::VideoNv12U8)
+        {
+            return None;
+        }
+        self.outputs
+            .iter()
+            .find(|output| output.kind == OutputKind::AudioPcmF32)
+    }
+
+    /// Whether this non-diffusion graph declares a standalone `AUDIO_PCM_F32` output
+    /// (not co-emitted alongside `VIDEO_NV12_U8`).
+    pub fn has_standalone_ar_audio_output(&self) -> bool {
+        self.standalone_ar_audio_output().is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
