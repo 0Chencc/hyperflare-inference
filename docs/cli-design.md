@@ -162,7 +162,14 @@ errors, and resolved values serialize into `PreparationManifest`.
   deduplicating peer LCM atoms into rank zero's atom store before assembling one
   unified core. `--fail-on-divergence` fails export if any shared or partitioned
   view produces distinct SHA-256 bytes across deployments instead of routing
-  diverged views per-TP.
+  diverged views per-TP. `--max-concurrency` accepts either a single positive
+  integer `N` or a per-TP schedule `TP:N,...` (for example `1:32,2:64`, with
+  unlisted `--tp` sizes retaining their default); per-TP schedules require
+  `--tp`, reject TP keys absent from `--tp`, resolve and validate each `--tp`
+  size independently, and rewrite to plain integers on each child deployment.
+  Unified export variants apply their declared `strip_flags` and `extra_args`
+  to each child deployment's `explicit_flags` during planning and
+  `adjust_resolved` as well as child argv rewriting.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
   (request capacity, actual proposal draws, per-request width, aggregate target
   rows); standalone proposal/verification graphs are not loadable. `--no-mtp`
@@ -266,14 +273,17 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   Low-level `--[no-]embedding-table-resident-scales`,
   `--no-embedding-table-prefetch`, and `--embedding-table-workers` stay hidden
   until auto-derivation is qualified across all hardware.
-- **Served names, listener, video storage, and mDNS.** Cores embed the recipe's
-  canonical name; `--served-model-name` (`[models.<name>] served_model_name`)
-  replaces advertised aliases while keeping the canonical ID accepted and
-  exposed as `root`. `--host` accepts numeric IPv4 or unbracketed IPv6 (`::1`).
-  `--api-key-file` (`[server] api_key_file`, exclusive with `[server] api_key`)
-  loads the bearer key from a file. `--video-dir PATH` sets the directory
-  storing `/v1/videos` job records and completed MP4 files (default:
-  `[paths].video_dir`, else `~/.cache/flare/videos`). Non-loopback listeners
+- **Served names, listener, video/audio storage, and mDNS.** Cores embed the
+  recipe's canonical name; `--served-model-name` (`[models.<name>]
+  served_model_name`) replaces advertised aliases while keeping the canonical ID
+  accepted and exposed as `root`. `--host` accepts numeric IPv4 or unbracketed
+  IPv6 (`::1`). `--api-key-file` (`[server] api_key_file`, exclusive with
+  `[server] api_key`) loads the bearer key from a file. `--video-dir PATH` sets
+  the directory storing `/v1/videos` job records and completed MP4 files
+  (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
+  `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
+  uploaded reference metadata and WAV files (default: `[paths].audio_voices_dir`,
+  else `~/.cache/flare/voices`). Non-loopback listeners
   advertise `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server]
   advertise = false` ([mDNS advertisement](api.md#mdns-advertisement)).
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
@@ -486,13 +496,14 @@ below; additional optional keys are accepted when added manually:
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
 `[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
-(`prefix_cache`, `core_cache`, `video_dir`, read-only `hub_cache`), and
+(`prefix_cache`, `core_cache`, `video_dir`, `audio_voices_dir`, read-only
+`hub_cache`), and
 `[roce]`, ignoring unused keys everywhere except `[prefix_cache]` and `[roce]`,
 which enforce
 `deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core

@@ -3640,6 +3640,7 @@ mod tests {
             vocabulary: 32_000,
             input_vocabulary: 32_000,
             iteration_bounds: None,
+            audio_input: Default::default(),
             vision: crate::model::VisionCapabilities::disabled(),
             cache: CacheContract {
                 page_tokens: PAGE_TOKENS as usize,
@@ -3714,6 +3715,7 @@ mod tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![],
         };
