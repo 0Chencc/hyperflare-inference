@@ -344,14 +344,15 @@ fn download_for_model_at(
             .filter(|&count| count > 0);
     }
     let options = &effective_options;
-    let fallback_max_tp = gpu_count
+    let local_gpu_count = gpu_count
         .max(options.auto_gpu_count.unwrap_or(0))
         .max(1);
+    let fallback_max_tp = fallback_max_tp(gpu_count, options);
     let revision = match options.revision.as_deref().or(given_revision) {
         Some(revision) => revision.to_owned(),
         None => match detected_plan.as_ref() {
             Some(plan) => plan.platform.to_owned(),
-            None => crate::hardware::detect(fallback_max_tp)?.to_owned(),
+            None => crate::hardware::detect(local_gpu_count)?.to_owned(),
         },
     };
     validate_relative(&revision)?;
@@ -2499,7 +2500,8 @@ fn refresh_model_at(
     let revision = requested.revision.as_deref().unwrap();
     log::info!("Checking model origin: {}@{revision}", origin.repository);
     let repo = Repo::with_revision(origin.repository.clone(), RepoType::Model, revision.into());
-    let info = match resolve_revision(&api, &repo, gpu_count.max(1), None) {
+    let fallback_max_tp = fallback_max_tp(gpu_count, &requested);
+    let info = match resolve_revision(&api, &repo, fallback_max_tp, None) {
         Ok(info) => info,
         Err(error) => {
             let kind = classify_refresh_error(error.as_ref());
@@ -3720,6 +3722,15 @@ fn classify_refresh_error(
 
 fn tp_revision_alias(revision: &str) -> bool {
     flare_helios::core::naming::PLATFORMS.contains(&revision)
+}
+
+fn fallback_max_tp(gpu_count: usize, options: &HubOptions) -> usize {
+    if let Some(requested_max) = options.tensor_parallel.iter().copied().max() {
+        return (requested_max as usize).max(1);
+    }
+    gpu_count
+        .max(options.auto_gpu_count.unwrap_or(0))
+        .max(1)
 }
 
 fn validate_commit(commit: &str) -> Result<()> {
@@ -6903,6 +6914,128 @@ pub(crate) mod tests {
         assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp4"), Some(&1));
         assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp3"), Some(&1));
         assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp2"), Some(&1));
+        let origin = entry_origin(
+            &flare_helios::core::cache::Root::open(options.core_cache.as_deref().unwrap()).unwrap(),
+            &entry,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(origin.sizes, vec![2]);
+    }
+
+    #[test]
+    fn repeat_zero_arg_refresh_succeeds_for_cached_tp_fallback_core() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        let download_opts = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root.clone()),
+            auto_gpu_count: Some(4),
+            ..Default::default()
+        };
+        let mut initial_routes = core_routes(source_root, "sel/repeat", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            initial_routes = initial_routes.document(
+                format!("/api/models/sel/repeat/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (endpoint, worker, _) = mock_hub_counted(initial_routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/repeat",
+            &download_opts,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        // Repeat zero-arg `flare run` hits the cached entry with `gpu_count = 0` and
+        // `auto_gpu_count = None`; refresh must derive fallback_max_tp from `origin.sizes` ([2])
+        // so it checks `gb202` (404) -> `gb202-tp2` (200) instead of failing on `gb202-tp1`.
+        let store = flare_helios::core::cache::Root::open(&model_root).unwrap();
+        let refresh_opts = HubOptions {
+            core_cache: Some(model_root),
+            ..Default::default()
+        };
+        let mut refresh_routes = core_routes(source_root, "sel/repeat", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp1"] {
+            refresh_routes = refresh_routes.document(
+                format!("/api/models/sel/repeat/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (refresh_endpoint, refresh_worker, refresh_log) = mock_hub_counted(refresh_routes);
+        let entry_id = entry.id().to_owned();
+        let refreshed = refresh_model_at(
+            &refresh_endpoint,
+            &store,
+            entry,
+            false,
+            &refresh_opts,
+            0,
+            &[],
+            None,
+            &publishers,
+        )
+        .unwrap();
+        refresh_worker.join().unwrap();
+        assert_eq!(refreshed.id(), entry_id);
+        let seen = refresh_log.lock().unwrap();
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202"), Some(&1));
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202-tp2"), Some(&1));
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202-tp1"), None);
+    }
+
+    #[test]
+    fn explicit_tensor_parallel_without_gpus_uses_tp_revision_fallback() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root),
+            tensor_parallel: vec![2],
+            auto_gpu_count: None,
+            ..Default::default()
+        };
+        let routes = core_routes(source_root, "sel/explicit-tp", "gb202-tp2").document(
+            "/api/models/sel/explicit-tp/revision/gb202",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/explicit-tp",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let requested = log.lock().unwrap();
+        assert_eq!(
+            requested.documents.get("/api/models/sel/explicit-tp/revision/gb202"),
+            Some(&1)
+        );
+        assert_eq!(
+            requested.documents.get("/api/models/sel/explicit-tp/revision/gb202-tp2"),
+            Some(&1)
+        );
         let origin = entry_origin(
             &flare_helios::core::cache::Root::open(options.core_cache.as_deref().unwrap()).unwrap(),
             &entry,

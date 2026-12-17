@@ -335,6 +335,18 @@ impl Shape {
         }
     }
 
+    /// Decompose `self` into `(ring, chain, proxy, hairpin)` booleans matching
+    /// [`Shape::from_flags`] and [`Shape::from_persisted`].
+    pub fn to_flags(self) -> (bool, bool, bool, bool) {
+        match self {
+            Shape::Mesh => (false, false, false, false),
+            Shape::Ring => (true, false, true, false),
+            Shape::Chain => (false, true, true, false),
+            Shape::HairpinRing => (true, false, false, true),
+            Shape::HairpinChain => (false, true, false, true),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Shape::Mesh => "mesh",
@@ -1420,18 +1432,21 @@ pub fn infer_shape(
             }
         }
     }
-    let hairpin_capable = world <= 4
-        && ((0..world).all(|r| {
+    let hairpin_ring_capable = world <= 4
+        && (0..world).all(|r| {
             plan_shape_routes_with_transit(endpoints, r, rails, Shape::HairpinRing, links).is_ok()
-        }) || (0..world).all(|r| {
+        });
+    let hairpin_chain_capable = world <= 4
+        && (0..world).all(|r| {
             plan_shape_routes_with_transit(endpoints, r, rails, Shape::HairpinChain, links).is_ok()
-        }));
+        });
     crate::runtime_core::policy::infer_roce_shape(
         world,
         requires_closed_ring_proxy,
         explicit_shape,
         &reachable,
-        hairpin_capable,
+        hairpin_ring_capable,
+        hairpin_chain_capable,
     )
     .map_err(failure)
 }
@@ -3300,5 +3315,69 @@ mod tests {
         assert_eq!(names(&fabric.endpoints), ["rocep1s0f1"]);
         assert_eq!((fabric.gid_indices.as_slice(), fabric.traffic_class), (&[3][..], 106));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shape_to_flags_round_trips_cli_and_persisted_forms() {
+        for shape in [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ] {
+            let (ring, chain, proxy, hairpin) = shape.to_flags();
+            assert_eq!(Shape::from_flags(ring, chain, proxy), shape);
+            assert_eq!(Shape::from_persisted(ring, chain, hairpin).unwrap(), shape);
+        }
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn infer_shape_falls_back_to_proxy_ring_when_hairpin_ring_fails_but_hairpin_chain_passes() {
+        // 4-rank closed ring with 2 link-local LLDP-paired rails per neighbor edge where rank 2's
+        // CW and CCW rail indices are inverted relative to rank 0. `HairpinRing` fails equal-arc
+        // HCA disjointness while `HairpinChain` still plans every rank on the open chain.
+        let ll = |name: &str, host: u8, mac: &str, neighbors: &[&str]| Endpoint {
+            name: name.into(),
+            ipv4: Some((Ipv4Addr::new(169, 254, 1, host), 16)),
+            mac: Some(mac.into()),
+            neighbors: neighbors.iter().map(|s| (*s).into()).collect(),
+            ..Endpoint::default()
+        };
+        let endpoints = vec![
+            vec![
+                ll("r0d0", 1, "00:00:00:00:00:00", &["00:00:00:00:00:10", "00:00:00:00:00:30"]),
+                ll("r0d1", 2, "00:00:00:00:00:01", &["00:00:00:00:00:11", "00:00:00:00:00:31"]),
+            ],
+            vec![
+                ll("r1d0", 3, "00:00:00:00:00:10", &["00:00:00:00:00:00", "00:00:00:00:00:21"]),
+                ll("r1d1", 4, "00:00:00:00:00:11", &["00:00:00:00:00:01", "00:00:00:00:00:20"]),
+            ],
+            vec![
+                ll("r2d0", 5, "00:00:00:00:00:20", &["00:00:00:00:00:11", "00:00:00:00:00:30"]),
+                ll("r2d1", 6, "00:00:00:00:00:21", &["00:00:00:00:00:10", "00:00:00:00:00:31"]),
+            ],
+            vec![
+                ll("r3d0", 7, "00:00:00:00:00:30", &["00:00:00:00:00:20", "00:00:00:00:00:00"]),
+                ll("r3d1", 8, "00:00:00:00:00:31", &["00:00:00:00:00:21", "00:00:00:00:00:01"]),
+            ],
+        ];
+        assert!(
+            plan_shape_routes_with_transit(&endpoints, 0, 2, Shape::HairpinRing, Links::All)
+                .is_err(),
+            "HairpinRing must fail equal-arc disjointness on inverted CW/CCW pairs"
+        );
+        assert!(
+            (0..4).all(|r| {
+                plan_shape_routes_with_transit(&endpoints, r, 2, Shape::HairpinChain, Links::All)
+                    .is_ok()
+            }),
+            "HairpinChain must still succeed on the underlying open chain"
+        );
+        assert_eq!(
+            infer_shape(&endpoints, Links::All, false, None).unwrap(),
+            Shape::Ring
+        );
     }
 }

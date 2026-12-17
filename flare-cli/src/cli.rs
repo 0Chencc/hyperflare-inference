@@ -753,7 +753,6 @@ impl OrbitPush {
             api_key_file: None,
             video_dir: None,
             scheduler_policy: "balanced".into(),
-            scheduler_checkpoint_extra_work_fraction: None,
             sleep_on_idle: None,
             sleep_on_idle_level: None,
             wake_on_request: false,
@@ -986,7 +985,6 @@ impl OrbitRun {
                 .scheduler_policy
                 .clone()
                 .unwrap_or_else(|| "balanced".into()),
-            scheduler_checkpoint_extra_work_fraction: None,
             sleep_on_idle: self.sleep_on_idle,
             sleep_on_idle_level: self.sleep_on_idle_level,
             wake_on_request: self.wake_on_request,
@@ -1160,10 +1158,6 @@ pub struct Run {
         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: String,
 
-    /// Extra checkpoint work fraction inherited from `[server] scheduler_checkpoint_extra_work_fraction`.
-    #[arg(skip)]
-    pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
-
     /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
     #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
     pub sleep_on_idle: Option<std::time::Duration>,
@@ -1222,9 +1216,6 @@ impl SchedulerOptions {
         }
         flags
     }
-
-    /// Writes any diagnostic scheduler flags into the server configuration object.
-    pub fn configure(&self, _config: &mut serde_json::Value) {}
 }
 
 /// CLI selector for auxiliary embedding table storage (`auto`, `disk`, `ram`, or `hybrid`).
@@ -1538,7 +1529,6 @@ impl Run {
             api_key_file: None,
             video_dir: None,
             scheduler_policy: "balanced".to_owned(),
-            scheduler_checkpoint_extra_work_fraction: None,
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
             config_memory_limit: None,

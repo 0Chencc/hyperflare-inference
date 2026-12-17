@@ -418,6 +418,10 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
     assert overlay.get("memory.limit") == Setting("48G", "[memory]")
 
+    empty_limit = load(tmp_path, '[memory]\nlimit = ""\nreserve = "0"\n')
+    assert empty_limit.get("memory.limit") == Setting("", "[memory]")
+    assert empty_limit.reserve_bytes == 0
+
     with pytest.raises(UsageError, match="api_key and api_key_file"):
         load(tmp_path, '[server]\napi_key = "a"\napi_key_file = "/tmp/b"\n')
     with pytest.raises(UsageError, match="limit and reserve"):

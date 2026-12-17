@@ -1308,53 +1308,58 @@ impl NativeModel {
                 .filter_map(|table| table.planes.weights.resident_bytes().ok().map(|b| b as u64))
                 .min()
                 .unwrap_or(0);
-            let auto_engram_budget = if has_engram && options.embedding_table_storage.is_none() {
-                if any_integrated {
-                    let shared_fixed = cores
-                        .iter()
-                        .zip(&model.ranks)
-                        .filter(|(_, r)| r.integrated)
-                        .try_fold(0u64, |acc, (core, _)| {
-                            Ok::<u64, crate::Error>(
-                                acc.saturating_add(super::memory::fixed_bytes(core, true)?)
-                                    .saturating_add(super::memory::min_device_pool_bytes(core)?),
-                            )
-                        })?;
-                    let min_free = initial
-                        .iter()
-                        .zip(&model.ranks)
-                        .filter(|(_, r)| r.integrated)
-                        .map(|(m, _)| m.free)
-                        .min()
-                        .unwrap_or(0);
-                    let min_total = initial
-                        .iter()
-                        .zip(&model.ranks)
-                        .filter(|(_, r)| r.integrated)
-                        .map(|(m, _)| m.total)
-                        .min()
-                        .unwrap_or(0);
-                    let default_headroom =
-                        super::memory::headroom(&model.server_config, Some(&prepared))?;
-                    let budget_after_fixed = super::memory::limited_budget(
-                        super::memory::MemorySnapshot {
-                            free: min_free,
-                            total: min_total,
-                        },
-                        shared_fixed,
-                        options.memory_limit,
-                        default_headroom,
-                        true,
-                        0,
-                    )
+            let embedding_profile = super::policy::EmbeddingProfile {
+                has_tables: has_engram,
+                has_scale_planes,
+                has_prefetch_mailboxes: engram_prefetch_queue_bytes > 0,
+                weight_bytes: engram_weight_bytes,
+                scale_bytes: engram_scale_bytes,
+                smallest_table_weight_bytes,
+                staging_and_queue_bytes: staging_bytes.saturating_add(engram_prefetch_queue_bytes),
+            };
+            let resolved_embedding = if !has_engram {
+                super::policy::ResolvedEmbeddingPlan::default()
+            } else if any_integrated {
+                let fixed_model_bytes = cores
+                    .iter()
+                    .zip(&model.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .try_fold(0u64, |acc, (core, _)| {
+                        Ok::<u64, crate::Error>(
+                            acc.saturating_add(super::memory::fixed_bytes(core, true)?),
+                        )
+                    })?;
+                let min_device_pool_bytes = cores
+                    .iter()
+                    .zip(&model.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .try_fold(0u64, |acc, (core, _)| {
+                        Ok::<u64, crate::Error>(
+                            acc.saturating_add(super::memory::min_device_pool_bytes(core)?),
+                        )
+                    })?;
+                let min_free = initial
+                    .iter()
+                    .zip(&model.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .map(|(m, _)| m.free)
+                    .min()
                     .unwrap_or(0);
-                    let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
-                    let context_tokens = model.server_config["max_sequence_tokens"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    let kv_concurrency_bytes = if context_tokens > 0
-                        && prepared.cache.page_tokens > 0
-                    {
+                let min_total = initial
+                    .iter()
+                    .zip(&model.ranks)
+                    .filter(|(_, r)| r.integrated)
+                    .map(|(m, _)| m.total)
+                    .min()
+                    .unwrap_or(0);
+                let default_headroom =
+                    super::memory::headroom(&model.server_config, Some(&prepared))?;
+                let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
+                let context_tokens = model.server_config["max_sequence_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let kv_concurrency_bytes =
+                    if context_tokens > 0 && prepared.cache.page_tokens > 0 {
                         let ceiling = super::memory::page_ceiling(
                             options.kv_cache_limit,
                             true,
@@ -1389,35 +1394,240 @@ impl NativeModel {
                     } else {
                         0
                     };
-                    Some(budget_after_fixed.saturating_sub(kv_concurrency_bytes))
-                } else {
-                    let host = super::memory::host_ram_bytes().unwrap_or_default();
-                    let fixed_mapped_host: u64 = cores
-                        .iter()
-                        .flat_map(|c| &c.allocations)
-                        .filter(|a| a.sizing.is_none() && matches!(a.memory, Memory::MappedHost))
-                        .fold(0u64, |acc, a| acc.saturating_add(a.nbytes as u64));
-                    let reserve = flare_selene::offload::host_reserve_bytes(host.total);
-                    Some(
-                        host.free
-                            .saturating_sub(fixed_mapped_host)
-                            .saturating_sub(reserve),
-                    )
+                match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
+                    memory: super::memory::MemorySnapshot {
+                        free: min_free,
+                        total: min_total,
+                    },
+                    memory_limit: options.memory_limit,
+                    default_headroom,
+                    fixed_model_bytes,
+                    min_device_pool_bytes,
+                    kv_concurrency_context_bytes: kv_concurrency_bytes,
+                    embedding: embedding_profile,
+                    explicit_embedding_storage: options.embedding_table_storage,
+                    explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
+                    explicit_resident_scales: options.embedding_table_resident_scales,
+                    no_embedding_prefetch: options.no_embedding_table_prefetch,
+                }) {
+                    Ok(plan) => plan.embedding,
+                    Err(_) => super::policy::resolve_auto_embedding_plan(
+                        embedding_profile,
+                        0,
+                        true,
+                        options.embedding_table_storage,
+                        options.embedding_table_cache_bytes,
+                        options.embedding_table_resident_scales,
+                        options.no_embedding_table_prefetch,
+                    ),
                 }
             } else {
-                None
+                let host = super::memory::host_ram_bytes().unwrap_or_default();
+                let fixed_mapped_host: u64 = cores
+                    .iter()
+                    .flat_map(|c| &c.allocations)
+                    .filter(|a| a.sizing.is_none() && matches!(a.memory, Memory::MappedHost))
+                    .fold(0u64, |acc, a| acc.saturating_add(a.nbytes as u64));
+                #[cfg(windows)]
+                let wddm_non_local_budget = model
+                    .ranks
+                    .iter()
+                    .filter(|r| !r.integrated)
+                    .filter_map(|rank| {
+                        rank.wddm_adapter
+                            .get_or_init(|| super::wddm::Adapter::open(rank.device))
+                            .as_ref()
+                            .and_then(|adapter| adapter.non_local_memory())
+                            .map(|(budget, usage)| budget.saturating_sub(usage))
+                    })
+                    .min();
+                #[cfg(not(windows))]
+                let wddm_non_local_budget: Option<u64> = None;
+
+                let has_kv_planes = cores.iter().any(|core| {
+                    core.allocations
+                        .iter()
+                        .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
+                });
+                let raw_page_tokens = model.server_config["page_tokens"].as_u64().unwrap_or(0);
+                let zero_kv =
+                    !has_kv_planes && raw_page_tokens == 0 && prepared.cache.page_tokens == 0;
+                let page_width = prepared.cache.page_tokens as u64;
+                let page_tokens = if zero_kv { 0 } else { raw_page_tokens };
+                let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
+                let context_tokens = model.server_config["max_sequence_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let width = cores[0]
+                    .execution
+                    .as_ref()
+                    .map(|exec| {
+                        exec.graphs
+                            .iter()
+                            .filter_map(|graph| {
+                                prepared
+                                    .graph(&graph.name)
+                                    .ok()
+                                    .map(|g| g.state_rows_per_request as u64)
+                            })
+                            .max()
+                            .unwrap_or(1)
+                    })
+                    .unwrap_or(1);
+                let draft_page_offset = prepared
+                    .cache
+                    .page_tables
+                    .iter()
+                    .filter(|view| {
+                        prepared
+                            .graphs
+                            .iter()
+                            .any(|g| g.inputs.iter().any(|b| b.buffer == view.buffer))
+                    })
+                    .map(|view| view.page_offset as u64)
+                    .max()
+                    .unwrap_or(0);
+                let extent = cores
+                    .iter()
+                    .flat_map(|core| &core.allocations)
+                    .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+                    .map(|s| s.maximum)
+                    .min()
+                    .unwrap_or(0);
+                let ceiling = if !zero_kv && context_tokens > 0 && page_width > 0 {
+                    super::memory::page_ceiling(
+                        options.kv_cache_limit,
+                        false,
+                        context_tokens,
+                        active_slots,
+                        &prepared,
+                    )
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+                let minimum_pages = if !zero_kv && page_tokens > 0 {
+                    super::memory::minimum_kv_pages(active_slots, page_tokens, ceiling)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let kv_floor_pages = if !zero_kv && page_width > 0 && context_tokens > 0 {
+                    super::policy::discrete_auto_kv_floor_pages(
+                        context_tokens,
+                        page_width,
+                        draft_page_offset,
+                        active_slots,
+                        ceiling.map(|c| c.maximum),
+                        extent,
+                    )
+                } else {
+                    0
+                };
+                let host_vmm_supported = super::memory::host_vmm_supported_for_cores(
+                    &model.ranks,
+                    cores,
+                    zero_kv,
+                    options.kv_cache_extend,
+                );
+                let rank_integrated: Vec<bool> =
+                    model.ranks.iter().map(|r| r.integrated).collect();
+                let os_reserve = flare_selene::offload::host_reserve_bytes(host.total);
+                let host_avail_pinned = {
+                    let base = host
+                        .free
+                        .saturating_sub(fixed_mapped_host)
+                        .saturating_sub(if options.pool_ram_limit.is_none() {
+                            os_reserve
+                        } else {
+                            0
+                        });
+                    wddm_non_local_budget.map_or(base, |wddm| {
+                        base.min(wddm.saturating_sub(fixed_mapped_host))
+                    })
+                };
+                let default_headroom =
+                    super::memory::headroom(&model.server_config, Some(&prepared))?;
+                let est_avail: Vec<u64> = cores
+                    .iter()
+                    .zip(&initial)
+                    .map(|(core, snap)| {
+                        let fixed = super::memory::fixed_bytes(core, false).unwrap_or(0);
+                        super::memory::limited_budget(
+                            *snap,
+                            0,
+                            options.memory_limit,
+                            default_headroom,
+                            false,
+                            fixed,
+                        )
+                        .unwrap_or(0)
+                    })
+                    .collect();
+                let device_totals: Vec<u64> = initial.iter().map(|s| s.total).collect();
+                let vram_kv_pages = if !zero_kv && page_tokens > 0 && page_width > 0 {
+                    super::memory::estimate_post_pool_vram_kv_pages(
+                        cores,
+                        &est_avail,
+                        &device_totals,
+                        &rank_integrated,
+                        active_slots,
+                        width,
+                        page_tokens,
+                        page_width,
+                        minimum_pages,
+                        ceiling,
+                        host_avail_pinned,
+                        host.total,
+                        options,
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                let async_wanted = super::memory::async_transfer_host_wanted_bytes(
+                    cores,
+                    &rank_integrated,
+                    host_avail_pinned,
+                    host.total,
+                    options.pool_ram_limit,
+                );
+                let discrete_ranks = rank_integrated.iter().filter(|&&i| !i).count() as u64;
+                super::policy::plan_discrete_host_memory(
+                    super::policy::DiscreteHostMemoryRequest {
+                        host_ram_free: host.free,
+                        host_ram_total: host.total,
+                        apply_host_reserve: true,
+                        wddm_non_local_budget,
+                        fixed_mapped_host,
+                        local_ranks: discrete_ranks,
+                        vram_kv_pages,
+                        kv_max_pages: ceiling.map_or(extent, |limit| limit.maximum.min(extent)),
+                        page_width,
+                        kv_floor_pages,
+                        spillable_bytes_per_page_per_rank:
+                            super::memory::spillable_kv_bytes_per_page(cores),
+                        kv_extend_mode: options.kv_cache_extend,
+                        host_vmm_supported,
+                        has_spillable_kv: super::memory::has_spillable_kv_plane(cores),
+                        async_host_pool_wanted_bytes: async_wanted,
+                        embedding: embedding_profile,
+                        explicit_embedding_storage: options.embedding_table_storage,
+                        explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
+                        explicit_resident_scales: options.embedding_table_resident_scales,
+                        no_embedding_prefetch: options.no_embedding_table_prefetch,
+                    },
+                )
+                .embedding
             };
-            let base_engram_plan = super::memory::plan_engram_host_memory_with_budget(
+            let base_engram_plan = super::memory::engram_host_plan_from_resolved(
                 has_engram,
-                has_scale_planes,
+                resolved_embedding,
                 engram_weight_bytes,
                 engram_scale_bytes,
-                smallest_table_weight_bytes,
                 staging_bytes,
                 engram_prefetch_queue_bytes,
-                any_integrated,
-                auto_engram_budget,
-                options,
             )?;
             let (engram_plan, hybrid_resident_tables, hybrid_total_tables, engram_group_plans) =
                 super::memory::refine_hybrid_engram_plan(
@@ -1429,17 +1639,11 @@ impl NativeModel {
                 )?;
             let embedding_table_storage = engram_plan.storage;
             let embedding_table_resident_scales = engram_plan.resident_scales;
-            let embedding_table_cache_bytes = engram_plan.cache_bytes;
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
             let embedding_table_prefetch_queue_bytes = engram_plan.prefetch_queue_bytes;
             let embedding_host_bytes = engram_plan.total_bytes;
             let resident_bytes = engram_plan.resident_bytes;
-            let defer_engram_row_cache = super::memory::should_defer_engram_row_cache(
-                has_engram,
-                any_integrated,
-                embedding_table_storage,
-                embedding_table_cache_bytes,
-            );
+            let defer_engram_row_cache = engram_plan.defer_row_cache;
             let embedding_memory = engram_plan.host_memory(defer_engram_row_cache);
             #[cfg(target_os = "linux")]
             let embedding_thp = if resident_bytes == 0 {

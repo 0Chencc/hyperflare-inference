@@ -210,7 +210,7 @@ impl RuntimeIdentity {
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
             adaptive_verification: options.adaptive_verification,
-            embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
+            embedding_table_storage: options.embedding_table_storage,
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
             prefix_cache: options.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: options

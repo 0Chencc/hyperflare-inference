@@ -58,8 +58,11 @@ pub fn visible_gpu_topology() -> Result<flare_helios::runtime_core::policy::GpuT
                     .copied()
                     .find(|&p| p == slug)
             });
-        // Unified-memory SoCs (GB10 / Jetson) report integrated memory or lack discrete total.
-        let integrated = platform_slug.is_some_and(|p| p == "gb10") || gpu.total_memory_bytes.is_none();
+        // NVML avoids `cuInit(0)` and exposes no integrated-device flag; unified-memory SoCs lack
+        // discrete NVML memory totals (`total_memory_bytes.is_none()`), and isolated capability
+        // probes overlay CUDA's authoritative `CU_DEVICE_ATTRIBUTE_INTEGRATED`.
+        let integrated =
+            gpu.total_memory_bytes.is_none() || platform_slug.is_some_and(|p| p == "gb10");
         let (total_bytes, free_bytes) = if integrated {
             let host = flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
             (

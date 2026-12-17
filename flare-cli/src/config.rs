@@ -75,10 +75,6 @@ impl Configuration {
                         run.scheduler_policy = policy.to_owned();
                     }
                 }
-                if run.scheduler_checkpoint_extra_work_fraction.is_none() {
-                    run.scheduler_checkpoint_extra_work_fraction =
-                        self.server.scheduler_checkpoint_extra_work_fraction;
-                }
                 if run.sleep_on_idle.is_none() {
                     if let Some(idle) = self.sleep_on_idle()? {
                         run.sleep_on_idle = Some(idle);
@@ -419,16 +415,19 @@ mod tests {
 
     #[test]
     fn checkpoint_extra_work_fraction_configuration_is_retained_without_cli_flag() {
-        let args = ["flare", "run", "model.safetensors"];
         assert_eq!(
-            configured("", &args, &[]).1.scheduler_checkpoint_extra_work_fraction,
+            Configuration::parse("")
+                .unwrap()
+                .server
+                .scheduler_checkpoint_extra_work_fraction,
             None
         );
         for fraction in [0.0, 0.05, 1.0] {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={fraction}");
             assert_eq!(
-                configured(&text, &args, &[])
-                    .1
+                Configuration::parse(&text)
+                    .unwrap()
+                    .server
                     .scheduler_checkpoint_extra_work_fraction,
                 Some(fraction)
             );

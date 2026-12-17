@@ -269,6 +269,18 @@ impl Settings {
         let runtime = RuntimeSettings {
             host: bind.ip().to_string(),
             port: bind.port(),
+            kv_cache_limit: kv_cache_limit
+                .map(|limit| limit.to_string())
+                .unwrap_or_else(|| "auto".into()),
+            kv_cache_extend: nonempty(configuration.memory.kv_cache_extend.as_deref())
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_else(|| "auto".into()),
+            embedding_table_storage: match default_embedding_table_storage {
+                Some(Some(flare_helios::engram::Storage::Disk)) => "disk".into(),
+                Some(Some(flare_helios::engram::Storage::Ram)) => "ram".into(),
+                Some(Some(flare_helios::engram::Storage::Hybrid)) => "hybrid".into(),
+                Some(None) | None => "auto".into(),
+            },
             prefix_cache_disk_enabled: prefix_cache.disk.is_some(),
             prefix_cache_memory: prefix_cache
                 .memory_bytes
@@ -382,14 +394,43 @@ mod runtime_tests {
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
         desired.runtime.memory_limit="-8GiB".into();
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
-        desired.runtime.embedding_table_storage="disk".into();
+        desired.runtime.embedding_table_storage="auto".into();
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
+        desired.runtime.embedding_table_storage="disk".into();
+        assert_ne!(identity,desired.runtime_identity(&["example"]).unwrap());
+        desired.runtime.embedding_table_storage="auto".into();
         desired.runtime.max_concurrency=Some(1);
         assert_ne!(identity,desired.runtime_identity(&["example"]).unwrap());
         assert_eq!(active.load_options(&["example"]).unwrap().max_concurrency,Some(3));
         assert_eq!(desired.load_options(&["example"]).unwrap().max_concurrency,Some(1));
         assert_eq!(desired.api_key.as_deref(),Some("unchanged-secret"));
         assert!(!serde_json::to_string(&desired.runtime).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn configured_kv_limit_extend_and_embedding_storage_survive_load_options() {
+        let config = Configuration::parse(
+            "[memory]\nkv_cache_limit = 'concurrency'\nkv_cache_extend = 'off'\n[defaults]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(settings.runtime.kv_cache_limit, "concurrency");
+        assert_eq!(settings.runtime.kv_cache_extend, "off");
+        assert_eq!(settings.runtime.embedding_table_storage, "ram");
+        let options = settings.load_options(&[]).unwrap();
+        assert_eq!(
+            options.kv_cache_limit,
+            flare_helios::runtime_core::KvCacheLimit::Concurrency
+        );
+        assert_eq!(
+            options.kv_cache_extend,
+            flare_helios::runtime_core::KvCacheExtend::Off
+        );
+        assert_eq!(
+            options.embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
     }
     #[test]
     fn explicit_desktop_concurrency_wins_over_conflicting_model_aliases() {

@@ -463,13 +463,7 @@ fn root_on_with_shape(
             _ => effective_initial_shape(args, &core),
         }
     };
-    let (plan_ring, plan_chain, plan_hairpin) = match resolved_shape {
-        crate::cluster::Shape::Mesh => (false, false, false),
-        crate::cluster::Shape::Ring => (true, false, false),
-        crate::cluster::Shape::Chain => (false, true, false),
-        crate::cluster::Shape::HairpinRing => (true, false, true),
-        crate::cluster::Shape::HairpinChain => (false, true, true),
-    };
+    let (plan_ring, plan_chain, _, plan_hairpin) = resolved_shape.to_flags();
     let topology = Topology::plan_shape(
         &endpoints
             .iter()

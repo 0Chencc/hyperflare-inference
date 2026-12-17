@@ -299,8 +299,11 @@ impl Configuration {
 
     pub fn memory_limit(&self) -> Result<Option<MemoryLimit>, Failure> {
         let reserve = self.memory.reserve.as_deref();
-        let limit = self.memory.limit.as_deref();
-        if reserve.is_some() && limit.is_some() {
+        let limit = nonempty(self.memory.limit.as_deref());
+        if reserve.is_some() && nonempty(reserve).is_none() {
+            size(reserve, "memory.reserve")?;
+        }
+        if nonempty(reserve).is_some() && limit.is_some() {
             return Err(
                 "memory.limit and memory.reserve are mutually exclusive; set only one (use memory.limit = \"-<SIZE>\" for a reserve)".into(),
             );
@@ -528,5 +531,14 @@ embedding_table_storage = "hybrid"
                 "{name} should fail validation"
             );
         }
+        // Empty `memory.limit = ""` matches Python Ignition's built-in unset default.
+        let empty_limit = Configuration::parse("[memory]\nlimit = \"\"\n").unwrap();
+        assert_eq!(empty_limit.memory_limit().unwrap(), None);
+        let empty_limit_with_reserve =
+            Configuration::parse("[memory]\nlimit = \"\"\nreserve = \"0\"\n").unwrap();
+        assert_eq!(
+            empty_limit_with_reserve.memory_limit().unwrap(),
+            Some(MemoryLimit::Reserve(0))
+        );
     }
 }

@@ -109,7 +109,20 @@ pub fn probe_capabilities(ordinals: &[i32]) -> ProbedCapabilities {
         flare::hardware::visible_gpu_topology()
             .ok()
             .filter(|topo| !topo.gpus.is_empty())
-            .map(|topo| ProbedTopology::from_policy(&topo))
+            .map(|mut topo| {
+                // Overlay the CUDA driver's authoritative `CU_DEVICE_ATTRIBUTE_INTEGRATED`
+                // and memory snapshot from `visible_device_capabilities`.
+                for gpu in &mut topo.gpus {
+                    if let Some(cap) = devices.get(gpu.ordinal as usize) {
+                        gpu.integrated = cap.integrated;
+                        if cap.integrated {
+                            gpu.total_bytes = cap.memory.total;
+                            gpu.free_bytes = cap.memory.free;
+                        }
+                    }
+                }
+                ProbedTopology::from_policy(&topo)
+            })
     } else {
         None
     };

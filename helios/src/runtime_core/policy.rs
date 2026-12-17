@@ -30,12 +30,6 @@ pub const DEFAULT_DISCRETE_EMBEDDING_CACHE_CAP: u64 = 4 << 30;
 /// Maximum automatic disk row-cache size for auxiliary embedding tables on unified-memory GPUs (1 GiB).
 pub const DEFAULT_UNIFIED_EMBEDDING_CACHE_CAP: u64 = 1 << 30;
 
-/// Maximum automatic warm DRAM prefix-cache retention on single-host discrete GPUs (64 GiB).
-pub const MAX_DERIVED_PREFIX_CACHE_MEMORY_BYTES: u64 = 64 << 30;
-
-/// Default bounded shutdown drain deadline when derived warm DRAM and disk/pool tiers are active.
-pub const DEFAULT_DERIVED_SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
-
 /// One GPU visible to the process (already filtered by `CUDA_VISIBLE_DEVICES`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibleGpu {
@@ -796,12 +790,19 @@ pub fn resolve_auto_embedding_plan(
 pub struct DiscreteHostMemoryRequest {
     pub host_ram_free: u64,
     pub host_ram_total: u64,
+    /// Subtract Selene's scaled host OS/service reserve from `host_ram_free`.
+    /// Set `false` when the caller already applied host reserves (or `--pool-ram` opted out).
+    pub apply_host_reserve: bool,
     /// Optional Windows WDDM non-local pinned memory cap (`None` on Linux).
     pub wddm_non_local_budget: Option<u64>,
     pub fixed_mapped_host: u64,
     pub local_ranks: u64,
-    /// Device VRAM KV capacity achievable without host VMM spill.
+    /// Device VRAM KV capacity achievable without host VMM spill (post-`DEVICE_POOL`).
     pub vram_kv_pages: u64,
+    /// Maximum allowed total KV pages per rank (`min(ceiling, virtual_extent)`), or `0` if unbounded.
+    pub kv_max_pages: u64,
+    /// Logical tokens per KV page (used by `KvCacheExtend::Tokens`).
+    pub page_width: u64,
     /// Target KV floor for guarded `KvCacheExtend::Auto`.
     pub kv_floor_pages: u64,
     /// Total spillable KV bytes per logical page per rank.
@@ -816,137 +817,159 @@ pub struct DiscreteHostMemoryRequest {
     pub explicit_embedding_cache_bytes: Option<u64>,
     pub explicit_resident_scales: Option<bool>,
     pub no_embedding_prefetch: bool,
-    /// True only once Section 4 isolation qualification enables derived host prefix-cache defaults.
-    pub derived_prefix_cache_enabled: bool,
-    pub is_multi_host: bool,
 }
 
 /// Deterministic output of the discrete-GPU host-RAM waterfall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscreteHostMemoryPlan {
-    /// True when guarded `auto` (or explicit `ram`/`tokens`) actually spills KV to host VMM.
+    /// True when guarded `auto` (or explicit `ram`/`tokens`) spills KV to host VMM.
     pub kv_extend_active: bool,
     /// Host RAM bytes reserved across all local ranks for online host-VMM KV pages.
     pub kv_extend_host_bytes: u64,
-    /// Target total KV pages (device + host) planned for guarded `auto`.
+    /// Target total KV pages (device + host) planned for online KV extension.
     pub kv_extend_target_pages: u64,
     /// Host RAM budget available to `Execution.async_transfers` (`HOST_POOL`).
     pub async_host_pool_budget_bytes: u64,
     pub embedding: ResolvedEmbeddingPlan,
-    /// Derived warm DRAM prefix-cache retention (0 on multi-host or while Section 4 gated).
-    pub derived_prefix_cache_memory_bytes: u64,
 }
 
 /// Execute the deterministic discrete-GPU host-RAM waterfall:
-/// 0. Subtract fixed `MappedHost` and host OS reserve.
-/// 1. Guarded `--kv-cache-extend auto` up to `kv_floor_pages` ONLY when `vram_kv_pages < kv_floor_pages`
-///    (bounded by WDDM non-local budget on Windows). Zero cost when VRAM meets the floor.
-/// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining WDDM non-local budget.
+/// 0. Subtract fixed `MappedHost` and optional host OS reserve (bounded by WDDM non-local cap for pinned tiers).
+/// 1. Online KV extension (`auto` up to `kv_floor_pages` only when `vram_kv_pages < kv_floor_pages`;
+///    `tokens` up to target tokens; `ram` splitting 50/50 ahead of `HOST_POOL` when `HOST_POOL` is
+///    present and claiming remaining pinned RAM up to `kv_max_pages`).
+/// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
 /// 3. `--embedding-table-storage auto` (`ram` -> `hybrid` -> `disk`) from remaining general host RAM.
-/// 4. Derived warm DRAM prefix cache (single-host discrete only, post Section 4 gate).
 pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHostMemoryPlan {
     let ranks = req.local_ranks.max(1);
-    let os_reserve = flare_selene::offload::host_reserve_bytes(req.host_ram_total);
-    let mut general_avail = req
+    let os_reserve = if req.apply_host_reserve {
+        flare_selene::offload::host_reserve_bytes(req.host_ram_total)
+    } else {
+        0
+    };
+    let general_initial = req
         .host_ram_free
         .saturating_sub(req.fixed_mapped_host)
         .saturating_sub(os_reserve);
-    let mut pinned_avail = req
+    let pinned_initial = req
         .wddm_non_local_budget
-        .map_or(general_avail, |wddm| {
-            general_avail.min(wddm.saturating_sub(req.fixed_mapped_host))
+        .map_or(general_initial, |wddm| {
+            general_initial.min(wddm.saturating_sub(req.fixed_mapped_host))
         });
 
-    // Step 1: Guarded `--kv-cache-extend auto` (only if VRAM KV fell short of floor).
-    let (kv_extend_active, kv_extend_host_bytes, kv_extend_target_pages) = match req.kv_extend_mode
-    {
-        KvCacheExtend::Off => (false, 0, req.vram_kv_pages),
+    let bytes_per_page_total = req
+        .spillable_bytes_per_page_per_rank
+        .saturating_mul(ranks);
+    let max_extra_pages = |target_pages: u64| -> u64 {
+        let clamped = if req.kv_max_pages > 0 {
+            target_pages.min(req.kv_max_pages)
+        } else {
+            target_pages
+        };
+        clamped.saturating_sub(req.vram_kv_pages)
+    };
+    let spill_pages = |missing_pages: u64, budget: u64| -> (bool, u64, u64) {
+        if missing_pages == 0 || bytes_per_page_total == 0 || budget == 0 {
+            return (false, 0, req.vram_kv_pages);
+        }
+        let needed_bytes = missing_pages.saturating_mul(bytes_per_page_total);
+        let granted_bytes = needed_bytes.min(budget);
+        let granted_pages = granted_bytes / bytes_per_page_total;
+        let exact_bytes = granted_pages.saturating_mul(bytes_per_page_total);
+        if granted_pages == 0 {
+            (false, 0, req.vram_kv_pages)
+        } else {
+            (
+                true,
+                exact_bytes,
+                req.vram_kv_pages.saturating_add(granted_pages),
+            )
+        }
+    };
+
+    // Step 1 + Step 2: Online KV extension and `HOST_POOL` share the pinned budget.
+    let (
+        kv_extend_active,
+        kv_extend_host_bytes,
+        kv_extend_target_pages,
+        async_host_pool_budget_bytes,
+        async_consumed,
+    ) = match req.kv_extend_mode {
+        KvCacheExtend::Off => {
+            let async_consumed = req.async_host_pool_wanted_bytes.min(pinned_initial);
+            (false, 0, req.vram_kv_pages, pinned_initial, async_consumed)
+        }
         KvCacheExtend::Auto => {
-            if !req.host_vmm_supported
-                || !req.has_spillable_kv
-                || req.vram_kv_pages >= req.kv_floor_pages
-                || req.spillable_bytes_per_page_per_rank == 0
-                || pinned_avail == 0
-            {
-                (false, 0, req.vram_kv_pages)
-            } else {
-                let missing_pages = req.kv_floor_pages.saturating_sub(req.vram_kv_pages);
-                let bytes_per_page_total = req
-                    .spillable_bytes_per_page_per_rank
-                    .saturating_mul(ranks);
-                let needed_bytes = missing_pages.saturating_mul(bytes_per_page_total);
-                let granted_bytes = needed_bytes.min(pinned_avail);
-                let granted_pages = granted_bytes / bytes_per_page_total;
-                let exact_bytes = granted_pages.saturating_mul(bytes_per_page_total);
-                if granted_pages == 0 {
+            let (active, kv_bytes, target_pages) =
+                if !req.host_vmm_supported || !req.has_spillable_kv {
                     (false, 0, req.vram_kv_pages)
                 } else {
-                    (true, exact_bytes, req.vram_kv_pages.saturating_add(granted_pages))
+                    spill_pages(max_extra_pages(req.kv_floor_pages), pinned_initial)
+                };
+            let pool_budget = pinned_initial.saturating_sub(kv_bytes);
+            let async_consumed = req.async_host_pool_wanted_bytes.min(pool_budget);
+            (active, kv_bytes, target_pages, pool_budget, async_consumed)
+        }
+        KvCacheExtend::Tokens(tokens) => {
+            let (active, kv_bytes, target_pages) =
+                if !req.host_vmm_supported || !req.has_spillable_kv || req.page_width == 0 {
+                    (false, 0, req.vram_kv_pages)
+                } else {
+                    let target = tokens.get().div_ceil(req.page_width);
+                    spill_pages(max_extra_pages(target), pinned_initial)
+                };
+            let pool_budget = pinned_initial.saturating_sub(kv_bytes);
+            let async_consumed = req.async_host_pool_wanted_bytes.min(pool_budget);
+            (active, kv_bytes, target_pages, pool_budget, async_consumed)
+        }
+        KvCacheExtend::Ram => {
+            if !req.host_vmm_supported
+                || !req.has_spillable_kv
+                || bytes_per_page_total == 0
+                || pinned_initial == 0
+            {
+                let async_consumed = req.async_host_pool_wanted_bytes.min(pinned_initial);
+                (false, 0, req.vram_kv_pages, pinned_initial, async_consumed)
+            } else {
+                let max_ram_pages = if req.kv_max_pages > 0 {
+                    req.kv_max_pages.saturating_sub(req.vram_kv_pages)
+                } else {
+                    pinned_initial / bytes_per_page_total
+                };
+                if req.async_host_pool_wanted_bytes > 0 {
+                    // Split pinned host RAM 50/50 ahead of `HOST_POOL` (preserving `HOST_POOL`
+                    // capacity on pooled MoE cores); KV extend then uses all remaining pinned RAM
+                    // not consumed by `HOST_POOL` up to `kv_max_pages`.
+                    let kv_share = (pinned_initial / 2)
+                        .min(max_ram_pages.saturating_mul(bytes_per_page_total));
+                    let pool_budget = pinned_initial.saturating_sub(kv_share);
+                    let async_consumed = req.async_host_pool_wanted_bytes.min(pool_budget);
+                    let kv_budget = pinned_initial.saturating_sub(async_consumed);
+                    let (active, kv_bytes, target_pages) = spill_pages(max_ram_pages, kv_budget);
+                    (active, kv_bytes, target_pages, pool_budget, async_consumed)
+                } else {
+                    let (active, kv_bytes, target_pages) =
+                        spill_pages(max_ram_pages, pinned_initial);
+                    let pool_budget = pinned_initial.saturating_sub(kv_bytes);
+                    (active, kv_bytes, target_pages, pool_budget, 0)
                 }
             }
         }
-        KvCacheExtend::Ram => {
-            if !req.host_vmm_supported || !req.has_spillable_kv || pinned_avail == 0 {
-                (false, 0, req.vram_kv_pages)
-            } else {
-                let bytes_per_page_total = req
-                    .spillable_bytes_per_page_per_rank
-                    .saturating_mul(ranks)
-                    .max(1);
-                let extra_pages = pinned_avail / bytes_per_page_total;
-                (
-                    extra_pages > 0,
-                    extra_pages.saturating_mul(bytes_per_page_total),
-                    req.vram_kv_pages.saturating_add(extra_pages),
-                )
-            }
-        }
-        KvCacheExtend::Tokens(tokens) => {
-            // Exact token target is sized against `page_width` in `memory.rs`; reserve within pinned budget.
-            let _ = tokens;
-            let active = req.host_vmm_supported && req.has_spillable_kv;
-            (active, 0, req.vram_kv_pages)
-        }
     };
-    pinned_avail = pinned_avail.saturating_sub(kv_extend_host_bytes);
-    general_avail = general_avail.saturating_sub(kv_extend_host_bytes);
 
-    // Step 2: `HOST_POOL` (`Execution.async_transfers`).
-    let async_host_pool_budget_bytes = pinned_avail;
-    let async_consumed = req.async_host_pool_wanted_bytes.min(pinned_avail);
-    general_avail = general_avail.saturating_sub(async_consumed);
-
-    // Step 3: Auxiliary embedding tables (`--embedding-table-storage auto`).
+    // Step 3: Auxiliary embedding tables (`--embedding-table-storage auto`) from remaining host RAM.
+    let general_for_embeddings = general_initial
+        .saturating_sub(kv_extend_host_bytes)
+        .saturating_sub(async_consumed);
     let embedding = resolve_auto_embedding_plan(
         req.embedding,
-        general_avail,
+        general_for_embeddings,
         false,
         req.explicit_embedding_storage,
         req.explicit_embedding_cache_bytes,
         req.explicit_resident_scales,
         req.no_embedding_prefetch,
     );
-    let embedding_consumed = match embedding.storage {
-        Storage::Ram => req.embedding.total_ram_bytes().min(general_avail),
-        Storage::Hybrid | Storage::Disk => embedding
-            .cache_bytes
-            .saturating_add(if embedding.resident_scales {
-                req.embedding.scale_bytes
-            } else {
-                0
-            })
-            .saturating_add(req.embedding.staging_and_queue_bytes)
-            .min(general_avail),
-    };
-    general_avail = general_avail.saturating_sub(embedding_consumed);
-
-    // Step 4: Derived warm DRAM prefix cache (single-host discrete only, post Section 4 gate).
-    let derived_prefix_cache_memory_bytes =
-        if req.derived_prefix_cache_enabled && !req.is_multi_host {
-            (general_avail / 2).min(MAX_DERIVED_PREFIX_CACHE_MEMORY_BYTES)
-        } else {
-            0
-        };
 
     DiscreteHostMemoryPlan {
         kv_extend_active,
@@ -954,13 +977,13 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         kv_extend_target_pages,
         async_host_pool_budget_bytes,
         embedding,
-        derived_prefix_cache_memory_bytes,
     }
 }
 
 /// Inputs to the unified-memory DRAM waterfall (DGX Spark / RTX Spark N1X).
 #[derive(Clone, Copy, Debug)]
 pub struct UnifiedMemoryRequest {
+    /// Pre-allocation unified DRAM snapshot (`free` still includes `fixed_model_bytes`).
     pub memory: MemorySnapshot,
     pub memory_limit: Option<MemoryLimit>,
     pub default_headroom: u64,
@@ -983,8 +1006,6 @@ pub struct UnifiedMemoryPlan {
     /// Surplus DRAM left strictly above `min_device_pool_bytes + kv_concurrency_context_bytes`.
     pub surplus_above_kv: u64,
     pub embedding: ResolvedEmbeddingPlan,
-    /// Warm DRAM prefix cache is unconditionally 0 on unified memory.
-    pub derived_prefix_cache_memory_bytes: u64,
 }
 
 /// Execute the unified-memory DRAM waterfall inside `--memory-limit`:
@@ -995,11 +1016,11 @@ pub struct UnifiedMemoryPlan {
 pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPlan, String> {
     let budget_after_fixed = limited_budget(
         req.memory,
-        req.fixed_model_bytes,
+        0,
         req.memory_limit,
         req.default_headroom,
         true,
-        0,
+        req.fixed_model_bytes,
     )
     .map_err(|e| e.to_string())?;
 
@@ -1022,7 +1043,6 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
         budget_after_fixed,
         surplus_above_kv,
         embedding,
-        derived_prefix_cache_memory_bytes: 0,
     })
 }
 
@@ -1055,12 +1075,15 @@ pub fn resolve_sleep_wake(
     is_diffusion_only: bool,
 ) -> Result<SleepWakePlan, String> {
     if is_diffusion_only {
+        if sleep_on_idle.is_some() && sleep_source == SettingSource::Cli {
+            return Err(
+                "sleep_on_idle_seconds is not supported for diffusion-only runtimes".into(),
+            );
+        }
+        if explicit_wake == Some(true) && wake_source == SettingSource::Cli {
+            return Err("wake_on_request is not supported for diffusion-only runtimes".into());
+        }
         if sleep_on_idle.is_some() {
-            if sleep_source == SettingSource::Cli {
-                return Err(
-                    "sleep_on_idle_seconds is not supported for diffusion-only runtimes".into(),
-                );
-            }
             return Ok(SleepWakePlan {
                 sleep_on_idle: None,
                 wake_on_request: false,
@@ -1071,11 +1094,6 @@ pub fn resolve_sleep_wake(
             });
         }
         if explicit_wake == Some(true) {
-            if wake_source == SettingSource::Cli {
-                return Err(
-                    "wake_on_request is not supported for diffusion-only runtimes".into(),
-                );
-            }
             return Ok(SleepWakePlan {
                 sleep_on_idle: None,
                 wake_on_request: false,
@@ -1115,7 +1133,8 @@ pub fn infer_roce_shape(
     core_requires_closed_ring_proxy: bool,
     explicit_shape: Option<Shape>,
     reachable: &[Vec<bool>],
-    hairpin_capable: bool,
+    hairpin_ring_capable: bool,
+    hairpin_chain_capable: bool,
 ) -> Result<Shape, String> {
     if world < 2 {
         return Ok(Shape::Mesh);
@@ -1162,7 +1181,7 @@ pub fn infer_roce_shape(
         reachable[r][next] && reachable[next][r]
     });
     if closed_ring {
-        let shape = if world <= 4 && hairpin_capable {
+        let shape = if world <= 4 && hairpin_ring_capable {
             Shape::HairpinRing
         } else {
             Shape::Ring
@@ -1175,7 +1194,7 @@ pub fn infer_roce_shape(
 
     let open_chain = (0..world - 1).all(|r| reachable[r][r + 1] && reachable[r + 1][r]);
     if open_chain {
-        let shape = if world <= 4 && hairpin_capable {
+        let shape = if world <= 4 && hairpin_chain_capable {
             Shape::HairpinChain
         } else {
             Shape::Chain
@@ -1201,8 +1220,10 @@ pub struct SavedCluster {
 /// Auto-select peer rank hostnames for a multi-host core when `--hosts` is omitted.
 ///
 /// Matches a sole saved Orbit cluster of size `world` whose rank 0 is one of `local_names`,
-/// or a sole matching cluster containing a local name (re-anchored at rank 0), or when no
-/// clusters are defined, the exact set of paired nodes of size `world`.
+/// or a sole matching cluster containing a local name (re-anchored at rank 0: reversed when local
+/// is the final node so both open chains and closed rings keep neighbor adjacency, or cyclically
+/// rotated for interior nodes), or when no clusters are defined, the exact set of paired nodes of
+/// size `world`.
 pub fn select_auto_orbit_peers(
     world: usize,
     local_names: &[String],
@@ -1214,16 +1235,48 @@ pub fn select_auto_orbit_peers(
     }
     let is_local = |name: &str| local_names.iter().any(|l| l.eq_ignore_ascii_case(name));
 
-    let matching_clusters: Vec<&SavedCluster> = clusters
+    let matching_rank0: Vec<&SavedCluster> = clusters
         .iter()
         .filter(|c| c.nodes.len() == world && c.nodes.first().is_some_and(|n| is_local(n)))
         .collect();
-    if matching_clusters.len() == 1 {
-        let cluster = matching_clusters[0];
+    if matching_rank0.len() == 1 {
+        let cluster = matching_rank0[0];
         return Ok((Some(cluster.name.clone()), cluster.nodes[1..].to_vec()));
     }
-    if matching_clusters.len() > 1 {
-        let names: Vec<&str> = matching_clusters.iter().map(|c| c.name.as_str()).collect();
+    if matching_rank0.len() > 1 {
+        let names: Vec<&str> = matching_rank0.iter().map(|c| c.name.as_str()).collect();
+        return Err(format!(
+            "multiple saved Orbit clusters match {world} ranks ({}); select peers with --hosts or run `flare orbit run --cluster <NAME>`",
+            names.join(", ")
+        ));
+    }
+
+    let matching_containing: Vec<(&SavedCluster, usize)> = clusters
+        .iter()
+        .filter(|c| {
+            c.nodes.len() == world && c.nodes.iter().filter(|n| is_local(n)).count() == 1
+        })
+        .filter_map(|c| c.nodes.iter().position(|n| is_local(n)).map(|pos| (c, pos)))
+        .collect();
+    if matching_containing.len() == 1 {
+        let (cluster, pos) = matching_containing[0];
+        let peers: Vec<String> = if pos + 1 == world {
+            // Reversing from the terminal node preserves both open-chain and closed-ring edges.
+            cluster.nodes[..pos].iter().rev().cloned().collect()
+        } else {
+            cluster.nodes[pos + 1..]
+                .iter()
+                .chain(cluster.nodes[..pos].iter())
+                .cloned()
+                .collect()
+        };
+        return Ok((Some(cluster.name.clone()), peers));
+    }
+    if matching_containing.len() > 1 {
+        let names: Vec<&str> = matching_containing
+            .iter()
+            .map(|(c, _)| c.name.as_str())
+            .collect();
         return Err(format!(
             "multiple saved Orbit clusters match {world} ranks ({}); select peers with --hosts or run `flare orbit run --cluster <NAME>`",
             names.join(", ")
@@ -1623,10 +1676,13 @@ mod tests {
         let plan = plan_discrete_host_memory(DiscreteHostMemoryRequest {
             host_ram_free: 128 * GIB,
             host_ram_total: 128 * GIB,
+            apply_host_reserve: true,
             wddm_non_local_budget: Some(64 * GIB),
             fixed_mapped_host: 1 * GIB,
             local_ranks: 1,
             vram_kv_pages: floor + 500, // VRAM already beats floor!
+            kv_max_pages: 16_384,
+            page_width: 64,
             kv_floor_pages: floor,
             spillable_bytes_per_page_per_rank: 4 * MIB,
             kv_extend_mode: KvCacheExtend::Auto,
@@ -1646,75 +1702,118 @@ mod tests {
             explicit_embedding_cache_bytes: None,
             explicit_resident_scales: None,
             no_embedding_prefetch: false,
-            derived_prefix_cache_enabled: false,
-            is_multi_host: false,
         });
         assert!(!plan.kv_extend_active);
         assert_eq!(plan.kv_extend_host_bytes, 0);
-        // Parallax HOST_POOL keeps 100% of WDDM non-local budget (64 - 1 = 63 GiB), not halved!
+        // HOST_POOL keeps 100% of WDDM non-local budget (64 - 1 = 63 GiB), not halved.
         assert_eq!(plan.async_host_pool_budget_bytes, 63 * GIB);
-        // Embeddings fit in remaining general host RAM -> promoted to Ram!
+        // Embeddings fit in remaining general host RAM -> promoted to Ram.
         assert_eq!(plan.embedding.storage, Storage::Ram);
-        assert_eq!(plan.derived_prefix_cache_memory_bytes, 0);
     }
 
     #[test]
-    fn discrete_auto_kv_extend_spills_only_missing_floor_ahead_of_host_pool_within_wddm() {
+    fn discrete_auto_kv_extend_spills_only_missing_floor_ahead_of_host_pool_and_embeddings() {
         let floor = discrete_auto_kv_floor_pages(262_144, 64, 0, 4, None, 16_384); // 4096 pages
         let plan = plan_discrete_host_memory(DiscreteHostMemoryRequest {
             host_ram_free: 64 * GIB,
             host_ram_total: 64 * GIB,
+            apply_host_reserve: true,
             wddm_non_local_budget: Some(32 * GIB),
             fixed_mapped_host: 0,
             local_ranks: 1,
             vram_kv_pages: 1_024, // 64K tokens in VRAM; missing 3072 pages to reach 256K floor
+            kv_max_pages: 16_384,
+            page_width: 64,
             kv_floor_pages: floor,
             spillable_bytes_per_page_per_rank: 4 * MIB, // 3072 * 4 MiB = 12 GiB
             kv_extend_mode: KvCacheExtend::Auto,
             host_vmm_supported: true,
             has_spillable_kv: true,
             async_host_pool_wanted_bytes: 24 * GIB,
-            embedding: EmbeddingProfile::default(),
+            embedding: EmbeddingProfile {
+                has_tables: true,
+                has_scale_planes: true,
+                has_prefetch_mailboxes: true,
+                weight_bytes: 32 * GIB,
+                scale_bytes: 512 * MIB,
+                smallest_table_weight_bytes: 8 * GIB,
+                staging_and_queue_bytes: 64 * MIB,
+            },
             explicit_embedding_storage: None,
             explicit_embedding_cache_bytes: None,
             explicit_resident_scales: None,
             no_embedding_prefetch: false,
-            derived_prefix_cache_enabled: true,
-            is_multi_host: false,
         });
         assert!(plan.kv_extend_active);
         assert_eq!(plan.kv_extend_host_bytes, 12 * GIB);
         assert_eq!(plan.kv_extend_target_pages, floor);
         // WDDM 32 GiB - 12 GiB KV spill = 20 GiB left for HOST_POOL.
         assert_eq!(plan.async_host_pool_budget_bytes, 20 * GIB);
-        // Single-host post-gate warm DRAM prefix cache takes leftover general RAM.
-        assert!(plan.derived_prefix_cache_memory_bytes > 0);
+        // General RAM (~56 GiB) - 12 GiB KV - 20 GiB HOST_POOL = ~24 GiB < 32.5 GiB full RAM -> Hybrid!
+        assert_eq!(plan.embedding.storage, Storage::Hybrid);
     }
 
     #[test]
-    fn multi_host_forces_derived_warm_dram_prefix_cache_to_zero() {
-        let plan = plan_discrete_host_memory(DiscreteHostMemoryRequest {
-            host_ram_free: 256 * GIB,
-            host_ram_total: 256 * GIB,
+    fn discrete_ram_and_tokens_extend_reserve_ahead_of_host_pool_and_embeddings() {
+        let base = DiscreteHostMemoryRequest {
+            host_ram_free: 64 * GIB,
+            host_ram_total: 64 * GIB,
+            apply_host_reserve: false,
             wddm_non_local_budget: None,
             fixed_mapped_host: 0,
             local_ranks: 1,
-            vram_kv_pages: 4_096,
+            vram_kv_pages: 1_024,
+            kv_max_pages: 16_384,
+            page_width: 64,
             kv_floor_pages: 2_048,
             spillable_bytes_per_page_per_rank: 4 * MIB,
-            kv_extend_mode: KvCacheExtend::Auto,
+            kv_extend_mode: KvCacheExtend::Ram,
             host_vmm_supported: true,
             has_spillable_kv: true,
-            async_host_pool_wanted_bytes: 0,
-            embedding: EmbeddingProfile::default(),
+            async_host_pool_wanted_bytes: 40 * GIB,
+            embedding: EmbeddingProfile {
+                has_tables: true,
+                has_scale_planes: true,
+                has_prefetch_mailboxes: true,
+                weight_bytes: 20 * GIB,
+                scale_bytes: 512 * MIB,
+                smallest_table_weight_bytes: 4 * GIB,
+                staging_and_queue_bytes: 64 * MIB,
+            },
             explicit_embedding_storage: None,
             explicit_embedding_cache_bytes: None,
             explicit_resident_scales: None,
             no_embedding_prefetch: false,
-            derived_prefix_cache_enabled: true,
-            is_multi_host: true,
+        };
+        // Explicit `Ram` with HOST_POOL splits 50/50 ahead of HOST_POOL (32 GiB each).
+        let ram_pooled = plan_discrete_host_memory(base);
+        assert!(ram_pooled.kv_extend_active);
+        assert_eq!(ram_pooled.async_host_pool_budget_bytes, 32 * GIB);
+        assert_eq!(ram_pooled.kv_extend_host_bytes, 32 * GIB);
+        assert_eq!(ram_pooled.embedding.storage, Storage::Disk);
+        assert_eq!(ram_pooled.embedding.cache_bytes, 0);
+
+        // Explicit `Ram` without HOST_POOL claims remaining pinned RAM up to `kv_max_pages`.
+        let ram_dense = plan_discrete_host_memory(DiscreteHostMemoryRequest {
+            async_host_pool_wanted_bytes: 0,
+            ..base
         });
-        assert_eq!(plan.derived_prefix_cache_memory_bytes, 0);
+        assert!(ram_dense.kv_extend_active);
+        assert_eq!(ram_dense.kv_extend_host_bytes, (16_384 - 1_024) * 4 * MIB);
+        assert_eq!(ram_dense.kv_extend_target_pages, 16_384);
+
+        // Explicit `Tokens(262_144)` (4096 pages; 3072 host pages = 12 GiB) reserves 12 GiB ahead
+        // of HOST_POOL and embeddings.
+        let tokens_plan = plan_discrete_host_memory(DiscreteHostMemoryRequest {
+            kv_extend_mode: KvCacheExtend::Tokens(NonZeroU64::new(262_144).unwrap()),
+            ..base
+        });
+        assert!(tokens_plan.kv_extend_active);
+        assert_eq!(tokens_plan.kv_extend_host_bytes, 12 * GIB);
+        assert_eq!(tokens_plan.kv_extend_target_pages, 4_096);
+        assert_eq!(tokens_plan.async_host_pool_budget_bytes, 52 * GIB);
+        // 64 GiB - 12 GiB KV - 40 GiB HOST_POOL = 12 GiB left for embeddings -> Hybrid (not Ram).
+        assert_eq!(tokens_plan.embedding.storage, Storage::Hybrid);
     }
 
     // -------------------------------------------------------------------------
@@ -1753,7 +1852,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ample.embedding.storage, Storage::Ram);
-        assert_eq!(ample.derived_prefix_cache_memory_bytes, 0);
+        // Verify pre-allocation fixed weights are deducted even when `memory_limit` is `None`.
+        let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
+            memory: MemorySnapshot {
+                free: 60 * GIB,
+                total: 64 * GIB,
+            },
+            memory_limit: None,
+            default_headroom: 64 * MIB,
+            fixed_model_bytes: 40 * GIB,
+            min_device_pool_bytes: 0,
+            kv_concurrency_context_bytes: 12 * GIB,
+            embedding: emb,
+            explicit_embedding_storage: None,
+            explicit_embedding_cache_bytes: None,
+            explicit_resident_scales: None,
+            no_embedding_prefetch: false,
+        })
+        .unwrap();
+        assert_eq!(tight_unlimited.embedding.storage, Storage::Disk);
 
         // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Hybrid!
         let hybrid = plan_unified_memory(UnifiedMemoryRequest {
@@ -1845,6 +1962,16 @@ mod tests {
             true,
         );
         assert!(from_cli.is_err());
+
+        // Explicit CLI `--wake-on-request` still errors even if `sleep_on_idle` came from config.
+        let mixed = resolve_sleep_wake(
+            Some(Duration::from_secs(300)),
+            SettingSource::Config,
+            Some(true),
+            SettingSource::Cli,
+            true,
+        );
+        assert!(mixed.is_err());
     }
 
     // -------------------------------------------------------------------------
@@ -1854,30 +1981,35 @@ mod tests {
     #[test]
     fn roce_inference_auto_selects_ring_proxy_for_closed_ring_collectives() {
         let full_mesh = vec![vec![true; 4]; 4];
-        let shape = infer_roce_shape(4, true, None, &full_mesh, true).unwrap();
+        let shape = infer_roce_shape(4, true, None, &full_mesh, true, true).unwrap();
         assert_eq!(shape, Shape::Ring);
         // Explicit conflicting hairpin ring fails clearly.
-        assert!(infer_roce_shape(4, true, Some(Shape::HairpinRing), &full_mesh, true).is_err());
+        assert!(
+            infer_roce_shape(4, true, Some(Shape::HairpinRing), &full_mesh, true, true).is_err()
+        );
     }
 
     #[test]
     fn roce_inference_distinguishes_mesh_hairpin_ring_proxy_ring_and_chain() {
         // 4-node full mesh
         let mesh = vec![vec![true; 4]; 4];
-        assert_eq!(infer_roce_shape(4, false, None, &mesh, true).unwrap(), Shape::Mesh);
+        assert_eq!(
+            infer_roce_shape(4, false, None, &mesh, true, true).unwrap(),
+            Shape::Mesh
+        );
 
-        // 4-node closed ring: hairpin when capable, proxy when not
+        // 4-node closed ring: hairpin only when HairpinRing itself is capable (not merely HairpinChain)
         let mut ring4 = vec![vec![false; 4]; 4];
         for r in 0..4 {
             ring4[r][(r + 1) % 4] = true;
             ring4[(r + 1) % 4][r] = true;
         }
         assert_eq!(
-            infer_roce_shape(4, false, None, &ring4, true).unwrap(),
+            infer_roce_shape(4, false, None, &ring4, true, false).unwrap(),
             Shape::HairpinRing
         );
         assert_eq!(
-            infer_roce_shape(4, false, None, &ring4, false).unwrap(),
+            infer_roce_shape(4, false, None, &ring4, false, true).unwrap(),
             Shape::Ring
         );
 
@@ -1888,43 +2020,70 @@ mod tests {
             ring6[(r + 1) % 6][r] = true;
         }
         assert_eq!(
-            infer_roce_shape(6, false, None, &ring6, true).unwrap(),
+            infer_roce_shape(6, false, None, &ring6, true, true).unwrap(),
             Shape::Ring
         );
 
-        // 4-node open chain
+        // 4-node open chain: hairpin only when HairpinChain is capable
         let mut chain4 = vec![vec![false; 4]; 4];
         for r in 0..3 {
             chain4[r][r + 1] = true;
             chain4[r + 1][r] = true;
         }
         assert_eq!(
-            infer_roce_shape(4, false, None, &chain4, true).unwrap(),
+            infer_roce_shape(4, false, None, &chain4, false, true).unwrap(),
             Shape::HairpinChain
         );
         assert_eq!(
-            infer_roce_shape(4, false, None, &chain4, false).unwrap(),
+            infer_roce_shape(4, false, None, &chain4, true, false).unwrap(),
             Shape::Chain
         );
     }
 
     #[test]
-    fn auto_orbit_selects_sole_matching_cluster_and_rejects_ambiguous() {
+    fn auto_orbit_selects_sole_matching_cluster_reanchors_non_rank0_and_rejects_ambiguous() {
         let local = vec!["spark1".into()];
         let c1 = SavedCluster {
             name: "sparks4".into(),
-            nodes: vec!["spark1".into(), "spark2".into(), "spark3".into(), "spark4".into()],
+            nodes: vec![
+                "spark1".into(),
+                "spark2".into(),
+                "spark3".into(),
+                "spark4".into(),
+            ],
         };
         let c2 = SavedCluster {
             name: "sparks4-alt".into(),
-            nodes: vec!["spark1".into(), "spark4".into(), "spark3".into(), "spark2".into()],
+            nodes: vec![
+                "spark1".into(),
+                "spark4".into(),
+                "spark3".into(),
+                "spark2".into(),
+            ],
         };
         let (cluster, peers) = select_auto_orbit_peers(4, &local, &[c1.clone()], &[]).unwrap();
         assert_eq!(cluster.as_deref(), Some("sparks4"));
         assert_eq!(peers, vec!["spark2", "spark3", "spark4"]);
 
-        let err = select_auto_orbit_peers(4, &local, &[c1, c2], &[]).unwrap_err();
+        let err = select_auto_orbit_peers(4, &local, &[c1.clone(), c2.clone()], &[]).unwrap_err();
         assert!(err.contains("multiple saved Orbit clusters"));
+
+        // Non-rank-0 launch from terminal node reverses order (preserving chain and ring edges).
+        let (cluster_end, peers_end) =
+            select_auto_orbit_peers(4, &["spark4".into()], &[c1.clone()], &[]).unwrap();
+        assert_eq!(cluster_end.as_deref(), Some("sparks4"));
+        assert_eq!(peers_end, vec!["spark3", "spark2", "spark1"]);
+
+        // Non-rank-0 launch from interior node cyclically rotates.
+        let (cluster_mid, peers_mid) =
+            select_auto_orbit_peers(4, &["spark2".into()], &[c1.clone()], &[]).unwrap();
+        assert_eq!(cluster_mid.as_deref(), Some("sparks4"));
+        assert_eq!(peers_mid, vec!["spark3", "spark4", "spark1"]);
+
+        // Ambiguous non-rank-0 match across two clusters is rejected.
+        let err_non_zero =
+            select_auto_orbit_peers(4, &["spark3".into()], &[c1, c2], &[]).unwrap_err();
+        assert!(err_non_zero.contains("multiple saved Orbit clusters"));
     }
 
     // -------------------------------------------------------------------------
@@ -2037,10 +2196,13 @@ mod tests {
         let base = DiscreteHostMemoryRequest {
             host_ram_free: 64 << 30,
             host_ram_total: 128 << 30,
+            apply_host_reserve: true,
             wddm_non_local_budget: None,
             fixed_mapped_host: 2 << 30,
             local_ranks: 1,
             vram_kv_pages: 1_024,
+            kv_max_pages: 16_384,
+            page_width: 64,
             kv_floor_pages: discrete_auto_kv_floor_pages(131_072, 64, 0, 1, None, 16_384),
             spillable_bytes_per_page_per_rank: 1 << 20, // 1 MiB/page
             kv_extend_mode: KvCacheExtend::Auto,
@@ -2052,8 +2214,6 @@ mod tests {
             explicit_embedding_cache_bytes: None,
             explicit_resident_scales: None,
             no_embedding_prefetch: false,
-            derived_prefix_cache_enabled: false,
-            is_multi_host: false,
         };
         let auto_plan = plan_discrete_host_memory(base);
         assert!(auto_plan.kv_extend_active);
