@@ -1396,6 +1396,46 @@ pub fn serving_rails(endpoints: &[Vec<Endpoint>]) -> usize {
     endpoints.iter().map(Vec::len).min().unwrap_or(0).min(MAX_RAILS)
 }
 
+/// Infer the RoCE fabric shape and relay mode from rendezvous RDMA endpoints and core
+/// collective requirements, delegating policy rules to `runtime_core::policy::infer_roce_shape`.
+#[cfg(feature = "runtime-core")]
+pub fn infer_shape(
+    endpoints: &[Vec<Endpoint>],
+    links: Links,
+    requires_closed_ring_proxy: bool,
+    explicit_shape: Option<Shape>,
+) -> Result<Shape> {
+    let world = endpoints.len();
+    if world < 2 {
+        return Ok(Shape::Mesh);
+    }
+    let rails = serving_rails(endpoints).max(1);
+    let mut reachable = vec![vec![false; world]; world];
+    if let Ok(planner) = Planner::new(endpoints, rails, links) {
+        for (u, row) in reachable.iter_mut().enumerate() {
+            for (v, cell) in row.iter_mut().enumerate() {
+                if u == v || planner.peer(u, v).is_ok() {
+                    *cell = true;
+                }
+            }
+        }
+    }
+    let hairpin_capable = world <= 4
+        && ((0..world).all(|r| {
+            plan_shape_routes_with_transit(endpoints, r, rails, Shape::HairpinRing, links).is_ok()
+        }) || (0..world).all(|r| {
+            plan_shape_routes_with_transit(endpoints, r, rails, Shape::HairpinChain, links).is_ok()
+        }));
+    crate::runtime_core::policy::infer_roce_shape(
+        world,
+        requires_closed_ring_proxy,
+        explicit_shape,
+        &reachable,
+        hairpin_capable,
+    )
+    .map_err(failure)
+}
+
 impl Fabric {
     /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
     pub fn gid_index(&self) -> u32 {

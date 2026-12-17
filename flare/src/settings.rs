@@ -28,6 +28,9 @@ pub struct Settings {
     pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,
+    pub memory_limit: Option<MemoryLimit>,
+    pub kv_cache_limit: Option<flare_helios::runtime_core::KvCacheLimit>,
+    pub default_embedding_table_storage: Option<Option<flare_helios::engram::Storage>>,
     pub hub: HubOptions,
     pub trust_store: Option<PathBuf>,
     pub publisher_keys: Vec<PathBuf>,
@@ -200,6 +203,10 @@ impl Settings {
             ..HubOptions::default()
         };
         let memory_reserve = size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
+        let memory_limit = configuration.memory_limit()?;
+        let kv_cache_limit = configuration.kv_cache_limit()?;
+        let default_embedding_table_storage = configuration.default_embedding_table_storage()?;
+        let prefix_cache_pool = configuration.prefix_cache_pool(home)?;
         let prefix_cache_background_batch_bytes = size(
             nonempty(configuration.prefix_cache.background_batch_bytes.as_deref()),
             "prefix_cache.background_batch_bytes",
@@ -236,14 +243,17 @@ impl Settings {
                 .map(parse_max_age)
                 .transpose()?
                 .unwrap_or_default(),
-            pool: None,
+            pool: prefix_cache_pool,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let sleep_on_idle = configuration
             .sleep_on_idle()?
             .filter(|d| !d.is_zero());
         let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
-        let wake_on_request = configuration.wake_on_request();
+        let wake_on_request = configuration
+            .wake_on_request_override()
+            .unwrap_or(sleep_on_idle.is_some());
+        let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -289,11 +299,14 @@ impl Settings {
                     .unwrap_or(IpAddr::from([127, 0, 0, 1])),
                 port,
             ),
-            api_key: configuration.server.api_key.filter(|key| !key.is_empty()),
+            api_key: Some(resolved_api_key).filter(|key| !key.is_empty()),
             // Settings has no control for the advertisement, so only the file enables it.
             advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),
             memory_reserve,
+            memory_limit,
+            kv_cache_limit,
+            default_embedding_table_storage,
             hub,
             trust_store: None,
             publisher_keys: Vec::new(),
@@ -324,7 +337,11 @@ impl Settings {
         }
         let base = LoadOptions {
             max_concurrency: selected.or(self.max_concurrency),
-            memory_limit: self.memory_reserve.map(MemoryLimit::Reserve),
+            memory_limit: self
+                .memory_limit
+                .or_else(|| self.memory_reserve.map(MemoryLimit::Reserve)),
+            kv_cache_limit: self.kv_cache_limit.unwrap_or_default(),
+            embedding_table_storage: self.default_embedding_table_storage.flatten(),
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             ..LoadOptions::default()

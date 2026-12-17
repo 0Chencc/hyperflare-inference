@@ -13,6 +13,77 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Serializable snapshot of one visible GPU for subprocess capability probing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbedVisibleGpu {
+    pub ordinal: i32,
+    pub architecture: [i32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    pub integrated: bool,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Serializable host GPU topology (visible GPUs + NVLink P2P pairs).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbedTopology {
+    pub gpus: Vec<ProbedVisibleGpu>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nvlink_pairs: Vec<(usize, usize)>,
+}
+
+impl ProbedTopology {
+    pub fn from_policy(topology: &flare_helios::runtime_core::policy::GpuTopology) -> Self {
+        Self {
+            gpus: topology
+                .gpus
+                .iter()
+                .map(|g| ProbedVisibleGpu {
+                    ordinal: g.ordinal,
+                    architecture: g.architecture,
+                    platform: g.platform.map(str::to_owned),
+                    integrated: g.integrated,
+                    total_bytes: g.total_bytes,
+                    free_bytes: g.free_bytes,
+                })
+                .collect(),
+            nvlink_pairs: topology.nvlink_pairs.clone(),
+        }
+    }
+
+    pub fn to_policy(&self) -> flare_helios::runtime_core::policy::GpuTopology {
+        use flare_helios::runtime_core::policy::{GpuTopology, VisibleGpu};
+        GpuTopology {
+            gpus: self
+                .gpus
+                .iter()
+                .map(|g| VisibleGpu {
+                    ordinal: g.ordinal,
+                    architecture: g.architecture,
+                    platform: g.platform.as_deref().and_then(|slug| {
+                        flare_helios::core::naming::PLATFORMS
+                            .iter()
+                            .copied()
+                            .find(|&p| p == slug)
+                    }),
+                    integrated: g.integrated,
+                    total_bytes: g.total_bytes,
+                    free_bytes: g.free_bytes,
+                })
+                .collect(),
+            nvlink_pairs: self.nvlink_pairs.clone(),
+        }
+    }
+}
+
+/// Serializable result of the isolated `hardware-plan` probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbedHubPlan {
+    pub platform: String,
+    pub compatible_gpu_count: usize,
+}
+
 /// Pre-context device capabilities and host RAM observed inside a short-lived probe process.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbedCapabilities {
@@ -21,6 +92,9 @@ pub struct ProbedCapabilities {
     /// Driver or NVML probe error when device discovery failed, distinct from an empty mask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_error: Option<String>,
+    /// Visible GPU topology and NVLink P2P pairs for zero-argument placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<ProbedTopology>,
 }
 
 /// Probe pre-context device capabilities and host RAM in the current process.
@@ -31,11 +105,60 @@ pub fn probe_capabilities(ordinals: &[i32]) -> ProbedCapabilities {
         Ok(devices) => (devices, None),
         Err(err) => (Vec::new(), Some(err.to_string())),
     };
+    let topology = if ordinals.is_empty() && !devices.is_empty() {
+        flare::hardware::visible_gpu_topology()
+            .ok()
+            .filter(|topo| !topo.gpus.is_empty())
+            .map(|topo| ProbedTopology::from_policy(&topo))
+    } else {
+        None
+    };
     ProbedCapabilities {
         devices,
         host_ram: host_ram_bytes(),
         probe_error,
+        topology,
     }
+}
+
+/// Probe the Hub platform slug and compatible GPU count in the current process.
+pub fn probe_hub_plan(requested_revision: Option<&str>) -> Result<ProbedHubPlan> {
+    if let Some(rev) = requested_revision {
+        let topology = flare::hardware::visible_gpu_topology()?;
+        let count = topology
+            .gpus
+            .iter()
+            .filter(|gpu| gpu.platform == Some(rev))
+            .count();
+        return Ok(ProbedHubPlan {
+            platform: rev.to_owned(),
+            compatible_gpu_count: count,
+        });
+    }
+    let plan = flare::hardware::detect_hub_plan(None)?;
+    Ok(ProbedHubPlan {
+        platform: plan.platform.to_owned(),
+        compatible_gpu_count: plan.compatible_gpu_count,
+    })
+}
+
+/// Detect the Hub platform and compatible GPU count in a short-lived subprocess so NVML threads
+/// stay out of the launcher process before `environment::configure`.
+pub fn detect_hub_plan_isolated(requested_revision: Option<&str>) -> Result<ProbedHubPlan> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("hardware-plan");
+    if let Some(rev) = requested_revision {
+        command.arg("--revision").arg(rev);
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "hardware detection failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 /// Keep NVML's background threads out of the process that sets CUDA visibility.
@@ -150,6 +273,7 @@ mod tests {
                 total: 128 << 30,
             }),
             probe_error: None,
+            topology: None,
         };
         let encoded = serde_json::to_vec(&sample).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
@@ -161,6 +285,7 @@ mod tests {
             devices: Vec::new(),
             host_ram: sample.host_ram,
             probe_error: Some("cuInit failed".into()),
+            topology: None,
         };
         let decoded_err: ProbedCapabilities =
             serde_json::from_slice(&serde_json::to_vec(&with_err).unwrap()).unwrap();

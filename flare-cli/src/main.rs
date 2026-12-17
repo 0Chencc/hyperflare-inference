@@ -32,7 +32,6 @@ mod launch;
 #[cfg(unix)]
 mod orbit;
 mod parallax;
-mod plan_memory;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -81,6 +80,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&probed)?);
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if let cli::Command::HardwarePlan { revision } = &parsed.command {
+        let plan = hardware::probe_hub_plan(revision.as_deref())?;
+        println!("{}", serde_json::to_string(&plan)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let home = environment::home_directory()?;
     let config_path = parsed
         .config
@@ -122,6 +126,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             environment::configure(&devices)?;
             println!("{}", hardware::detect(gpu_count as usize)?);
             return Ok(std::process::ExitCode::SUCCESS);
+        }
+        cli::Command::HardwarePlan { .. } => {
+            return Err("hardware-plan must be dispatched before config load".into());
         }
         cli::Command::DeviceCapabilities { .. } => {
             return Err("device-capabilities must be dispatched before config load".into());
@@ -222,14 +229,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
-    let skip_env_for_offline_plan = args.plan_memory
-        && !args.plan_free_memory.is_empty()
-        && std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|v| v.is_empty());
-    if !args.gpus.is_empty() && !skip_env_for_offline_plan {
+    if !args.gpus.is_empty() {
         environment::configure(&args.gpus)?;
     }
     let key = configuration
-        .api_key(args.api_key_file.as_deref())
+        .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
     let mut progress = StartupProgress::stderr();
     #[cfg(unix)]
@@ -243,42 +247,61 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         let received = distribution::peer(&mut args, &mut progress).map_err(|e| e.to_string())?;
         configuration
-            .apply_model(&mut args.serving, &received.authorized.model_names()?)
+            .apply_model(&mut args.serving, None, &received.authorized.model_names()?)
             .map_err(|error| error.to_string())?;
         _lease = received.lease;
         (received.authorized, Some(received.membership))
     } else {
-        let (root, authorized, publisher, lease, rank0_capability) =
+        let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
-            .apply_model(&mut args.serving, &authorized.model_names()?)
+            .apply_model(
+                &mut args.serving,
+                Some(&mut args.served_model_name),
+                &authorized.model_names()?,
+            )
             .map_err(|error| error.to_string())?;
-        if args.plan_memory {
-            select_plan_memory_devices(
-                &mut args,
-                &authorized,
-                &mut progress,
-                skip_env_for_offline_plan,
-            )?;
-            progress.finish_animation();
-            plan_memory::run(&args, authorized)?;
-            return Ok(std::process::ExitCode::SUCCESS);
-        }
-        configure_core_devices(&mut args, &authorized, &mut progress)?;
+        configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
-        if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
-            && !args.stage_only
-        {
-            cluster::require_transport()?;
-            let shape = cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
-            shape
-                .validate_serving_world(world)
-                .map_err(|e| e.to_string())?;
-            shape
-                .validate_serving_collectives(
-                    flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized),
-                )
-                .map_err(|e| e.to_string())?;
+        if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
+            if args.hosts.is_empty() && args.rank.is_none() && args.rendezvous.is_none() {
+                if let Some((cluster_name, rank_order, peer_hosts)) =
+                    auto_orbit_cluster_for_world(world)?
+                {
+                    match cluster_name {
+                        Some(name) => eprintln!(
+                            "Using saved orbit cluster '{name}': {}",
+                            rank_order.join(" -> ")
+                        ),
+                        None => eprintln!(
+                            "Using paired orbit nodes: {}",
+                            rank_order.join(" -> ")
+                        ),
+                    }
+                    args.hosts = peer_hosts;
+                }
+            }
+            if !args.stage_only {
+                cluster::require_transport()?;
+                let explicit_shape =
+                    args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
+                if !explicit_shape
+                    && flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized)
+                {
+                    args.roce_ring = true;
+                    args.roce_proxy = true;
+                }
+                let shape =
+                    cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
+                shape
+                    .validate_serving_world(world)
+                    .map_err(|e| e.to_string())?;
+                shape
+                    .validate_serving_collectives(
+                        flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if !args.hosts.is_empty() {
             launched = Some(
@@ -292,7 +315,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         ) {
             (Some(_), Some(_)) => {
                 args.rank = Some(0);
-                let (authorized, membership) = distribution::root(
+                let (authorized, membership, effective_shape) = distribution::root(
                     authorized,
                     &publisher,
                     &root,
@@ -301,6 +324,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     rank0_capability,
                 )
                 .map_err(|e| e.to_string())?;
+                apply_resolved_roce_shape(&mut args, effective_shape);
                 (authorized, Some(membership))
             }
             (Some(_), None) => {
@@ -325,23 +349,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         flare_helios::runtime_core::AuthorizedCore,
         Option<flare_helios::core::cache::Entry>,
     ) = {
-        let (_, authorized, _, lease, _) =
+        let (_, authorized, _, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
-            .apply_model(&mut args.serving, &authorized.model_names()?)
+            .apply_model(
+                &mut args.serving,
+                Some(&mut args.served_model_name),
+                &authorized.model_names()?,
+            )
             .map_err(|error| error.to_string())?;
-        if args.plan_memory {
-            select_plan_memory_devices(
-                &mut args,
-                &authorized,
-                &mut progress,
-                skip_env_for_offline_plan,
-            )?;
-            progress.finish_animation();
-            plan_memory::run(&args, authorized)?;
-            return Ok(std::process::ExitCode::SUCCESS);
-        }
-        configure_core_devices(&mut args, &authorized, &mut progress)?;
+        configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         (authorized, lease)
     };
     #[cfg(windows)]
@@ -409,27 +426,29 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let phase = progress.phase("Read model configuration", None);
     let mut config = owner.server_config().clone();
     config["bind"] = bind.to_string().into();
-    if let Some(alpha) = &args.serving.mtp_adaptive_verification_alpha {
-        config["mtp_adaptive_verification_alpha"] = alpha.to_json_value();
-    }
     config["scheduler_policy"] = args.scheduler_policy.into();
-    if let Some(value) = args.scheduler_terminal_value {
-        config["scheduler_terminal_value"] = value.into();
-    }
-    if let Some(price) = args.scheduler_terminal_age_price {
-        config["scheduler_terminal_age_price"] = price.into();
-    }
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
     if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
+        if args.sleep_on_idle_from_config {
+            config["sleep_on_idle_from_config"] = true.into();
+        }
     }
     if let Some(level) = args.sleep_on_idle_level {
         config["sleep_on_idle_level"] = level.to_string().into();
     }
     if args.wake_on_request {
         config["wake_on_request"] = true.into();
+        if args.wake_on_request_from_config {
+            config["wake_on_request_from_config"] = true.into();
+        }
+    } else if args.no_wake_on_request {
+        config["wake_on_request"] = false.into();
+        if args.wake_on_request_from_config {
+            config["wake_on_request_from_config"] = true.into();
+        }
     }
     args.scheduler.configure(&mut config);
     if let Some(name) = args.served_model_name {
@@ -449,29 +468,86 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-fn select_plan_memory_devices(
-    args: &mut cli::Run,
-    core: &flare_helios::runtime_core::AuthorizedCore,
-    progress: &mut StartupProgress,
-    skip_env: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if args.gpus.is_empty() {
-        let local_ranks = if flare_helios::runtime_core::core_cluster(core).is_some() {
-            1
-        } else {
-            flare_helios::runtime_core::rank_needs(core).len()
-        };
-        args.serving.select_gpus(local_ranks);
-        if !skip_env {
-            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+#[cfg(unix)]
+fn apply_resolved_roce_shape(args: &mut cli::Run, shape: cluster::Shape) {
+    match shape {
+        cluster::Shape::Mesh => {
+            args.roce_ring = false;
+            args.roce_chain = false;
+            args.roce_proxy = false;
+            args.roce_hairpin = false;
+        }
+        cluster::Shape::Ring => {
+            args.roce_ring = true;
+            args.roce_chain = false;
+            args.roce_proxy = true;
+            args.roce_hairpin = false;
+        }
+        cluster::Shape::Chain => {
+            args.roce_ring = false;
+            args.roce_chain = true;
+            args.roce_proxy = true;
+            args.roce_hairpin = false;
+        }
+        cluster::Shape::HairpinRing => {
+            args.roce_ring = true;
+            args.roce_chain = false;
+            args.roce_proxy = false;
+            args.roce_hairpin = true;
+        }
+        cluster::Shape::HairpinChain => {
+            args.roce_ring = false;
+            args.roce_chain = true;
+            args.roce_proxy = false;
+            args.roce_hairpin = true;
         }
     }
-    Ok(())
+}
+
+#[cfg(unix)]
+fn auto_orbit_cluster_for_world(
+    world: usize,
+) -> Result<Option<(Option<String>, Vec<String>, Vec<String>)>, Box<dyn std::error::Error>> {
+    let orbit_path = orbit::store::Orbit::default_path();
+    if !orbit_path.is_file() {
+        return Ok(None);
+    }
+    let stored = orbit::store::Orbit::load(&orbit_path).map_err(|e| e.to_string())?;
+    let clusters: Vec<flare_helios::runtime_core::policy::SavedCluster> = stored
+        .cluster
+        .iter()
+        .map(
+            |(name, cluster)| flare_helios::runtime_core::policy::SavedCluster {
+                name: name.clone(),
+                nodes: cluster.nodes.clone(),
+            },
+        )
+        .collect();
+    let paired_nodes: Vec<String> = stored.node.iter().map(|n| n.name.clone()).collect();
+    let local_hostname = orbit::hostname();
+    let local_names = vec![local_hostname.clone()];
+    match flare_helios::runtime_core::policy::select_auto_orbit_peers(
+        world,
+        &local_names,
+        &clusters,
+        &paired_nodes,
+    ) {
+        Ok((cluster_name, peer_hosts)) if !peer_hosts.is_empty() => {
+            let mut rank_order = Vec::with_capacity(peer_hosts.len() + 1);
+            rank_order.push(local_hostname);
+            rank_order.extend(peer_hosts.iter().cloned());
+            Ok(Some((cluster_name, rank_order, peer_hosts)))
+        }
+        Ok(_) => Ok(None),
+        Err(msg) if msg.contains("multiple saved Orbit clusters") => Err(msg.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 fn configure_core_devices(
     args: &mut cli::Run,
     core: &flare_helios::runtime_core::AuthorizedCore,
+    probed_topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
     progress: &mut StartupProgress,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if args.gpus.is_empty() {
@@ -480,7 +556,46 @@ fn configure_core_devices(
         } else {
             flare_helios::runtime_core::rank_needs(core).len()
         };
-        args.serving.select_gpus(local_ranks);
+        if flare_helios::runtime_core::core_cluster(core).is_none()
+            && let Some(topology) = probed_topology
+        {
+            let needs = flare_helios::runtime_core::rank_needs(core);
+            if !needs.is_empty() {
+                let candidate = flare_helios::runtime_core::policy::DeploymentCandidate {
+                    id: core.deployment_id().unwrap_or("default").to_owned(),
+                    tensor_parallel: needs.len() as u32,
+                    architecture: needs[0].architecture,
+                    resident: true,
+                    min_per_gpu_bytes: needs.iter().map(|n| n.device_bytes).max().unwrap_or(0),
+                };
+                match flare_helios::runtime_core::policy::select_deployment_and_gpus(
+                    topology,
+                    &[candidate],
+                    None,
+                    None,
+                    None,
+                    args.load_options().memory_limit,
+                ) {
+                    Ok(selection) => {
+                        args.serving.gpus = selection.gpus;
+                    }
+                    Err(
+                        err @ flare_helios::runtime_core::policy::PlacementError::BusyCompatibleGpu {
+                            ..
+                        },
+                    ) => {
+                        return Err(err.to_string().into());
+                    }
+                    Err(_) => {
+                        args.serving.select_gpus(local_ranks);
+                    }
+                }
+            } else {
+                args.serving.select_gpus(local_ranks);
+            }
+        } else {
+            args.serving.select_gpus(local_ranks);
+        }
         progress.with_animation_paused(|| environment::configure(&args.gpus))?;
     }
     Ok(())
@@ -591,6 +706,7 @@ fn load_core_with_config(
         flare_helios::runtime_core::Publisher,
         Option<flare_helios::core::cache::Entry>,
         flare_helios::runtime_core::RankCapability,
+        Option<flare_helios::runtime_core::policy::GpuTopology>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -609,15 +725,22 @@ fn load_core_with_config(
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let had_gpus = !args.gpus.is_empty();
         configuration
-            .apply_model(&mut args.serving, &refs)
+            .apply_model(&mut args.serving, Some(&mut args.served_model_name), &refs)
             .map_err(|error| error.to_string())?;
         if !had_gpus && !args.gpus.is_empty() {
             progress.with_animation_paused(|| environment::configure(&args.gpus))?;
         }
     }
-    let (authorized, publisher, rank0_capability) =
+    let (authorized, publisher, rank0_capability, probed_topology) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
-    Ok((root, authorized, publisher, lease, rank0_capability))
+    Ok((
+        root,
+        authorized,
+        publisher,
+        lease,
+        rank0_capability,
+        probed_topology,
+    ))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -634,7 +757,7 @@ fn load_core(
     Box<dyn std::error::Error>,
 > {
     let (root, origin, lease) = resolve_core_path(args, progress)?;
-    let (authorized, publisher, _) =
+    let (authorized, publisher, _, _) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((root, authorized, publisher, lease))
 }

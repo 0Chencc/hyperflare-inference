@@ -549,11 +549,14 @@ impl Bootstrap {
                 }
             }
         }
-        let sleep_on_idle = object
+        let sleep_from_config = object
+            .get("sleep_on_idle_from_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_sleep_on_idle = object
             .get("sleep_on_idle_seconds")
             .filter(|value| !value.is_null())
             .map(|value| {
-                reject_for_diffusion(model.contract.is_diffusion_only(), "sleep_on_idle_seconds")?;
                 value
                     .as_u64()
                     .filter(|&secs| secs > 0)
@@ -580,15 +583,57 @@ impl Bootstrap {
                 );
             }
         };
-        let wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
-            None => false,
-            Some(Value::Bool(b)) => {
-                if *b {
+        let wake_from_config = object
+            .get("wake_on_request_from_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
+        };
+        let (sleep_on_idle, wake_on_request) = {
+            #[cfg(feature = "runtime-core")]
+            {
+                use crate::runtime_core::policy::{SettingSource, resolve_sleep_wake};
+                let sleep_src = if raw_sleep_on_idle.is_none() {
+                    SettingSource::Default
+                } else if sleep_from_config {
+                    SettingSource::Config
+                } else {
+                    SettingSource::Cli
+                };
+                let wake_src = if raw_wake_on_request.is_none() {
+                    SettingSource::Default
+                } else if wake_from_config {
+                    SettingSource::Config
+                } else {
+                    SettingSource::Cli
+                };
+                let plan = resolve_sleep_wake(
+                    raw_sleep_on_idle,
+                    sleep_src,
+                    raw_wake_on_request,
+                    wake_src,
+                    model.contract.is_diffusion_only(),
+                )
+                .map_err(crate::Error::from)?;
+                if let Some(warning) = plan.warning {
+                    eprintln!("warning: {warning}");
+                }
+                (plan.sleep_on_idle, plan.wake_on_request)
+            }
+            #[cfg(not(feature = "runtime-core"))]
+            {
+                if raw_sleep_on_idle.is_some() {
+                    reject_for_diffusion(model.contract.is_diffusion_only(), "sleep_on_idle_seconds")?;
+                }
+                if raw_wake_on_request == Some(true) {
                     reject_for_diffusion(model.contract.is_diffusion_only(), "wake_on_request")?;
                 }
-                *b
+                let wake = raw_wake_on_request.unwrap_or(raw_sleep_on_idle.is_some());
+                (raw_sleep_on_idle, wake)
             }
-            Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
         };
         let server = ServerConfig {
             log_to_stderr: true,

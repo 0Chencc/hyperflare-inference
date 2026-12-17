@@ -27,8 +27,108 @@ fn platform_from_capability(major: u32, minor: u32) -> Option<&'static str> {
 }
 
 pub fn detect(count: usize) -> Result<&'static str> {
+    if count == 0 {
+        return detect_hub_plan(None).map(|plan| plan.platform);
+    }
     let indices: Vec<_> = (0..count as i32).collect();
     detect_devices(&indices)
+}
+
+/// Build a pure [`flare_helios::runtime_core::policy::GpuTopology`] for GPUs visible under
+/// `CUDA_VISIBLE_DEVICES` without creating a CUDA context.
+pub fn visible_gpu_topology() -> Result<flare_helios::runtime_core::policy::GpuTopology> {
+    use flare_helios::runtime_core::policy::{GpuTopology, VisibleGpu};
+
+    let devices = inventory()?;
+    let nvml = Nvml::load().ok();
+    let mut visible: Vec<(u32, VisibleGpu)> = Vec::new();
+    for gpu in devices {
+        let Some(vis_ord) = gpu.visible_ordinal else {
+            continue;
+        };
+        let Some([major, minor]) = gpu.architecture else {
+            continue;
+        };
+        let platform_slug = gpu
+            .platform
+            .as_deref()
+            .and_then(|slug| {
+                flare_helios::core::naming::PLATFORMS
+                    .iter()
+                    .copied()
+                    .find(|&p| p == slug)
+            });
+        // Unified-memory SoCs (GB10 / Jetson) report integrated memory or lack discrete total.
+        let integrated = platform_slug.is_some_and(|p| p == "gb10") || gpu.total_memory_bytes.is_none();
+        let (total_bytes, free_bytes) = if integrated {
+            let host = flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
+            (
+                gpu.total_memory_bytes.unwrap_or(host.total),
+                gpu.free_memory_bytes.unwrap_or(host.free),
+            )
+        } else {
+            (
+                gpu.total_memory_bytes.unwrap_or(0),
+                gpu.free_memory_bytes.unwrap_or(0),
+            )
+        };
+        visible.push((
+            gpu.ordinal,
+            VisibleGpu {
+                ordinal: vis_ord as i32,
+                architecture: [major as i32, minor as i32],
+                platform: platform_slug,
+                integrated,
+                total_bytes,
+                free_bytes,
+            },
+        ));
+    }
+    visible.sort_by_key(|(_, g)| g.ordinal);
+
+    let mut nvlink_pairs = Vec::new();
+    if let Some(nvml) = nvml.as_ref() {
+        let handles: Vec<Option<_>> = visible
+            .iter()
+            .map(|(nvml_ord, _)| nvml.device_by_index(*nvml_ord).ok())
+            .collect();
+        for i in 0..handles.len() {
+            for j in (i + 1)..handles.len() {
+                if let (Some(a), Some(b)) = (handles[i], handles[j]) {
+                    let fwd = nvml.device_p2p_status(
+                        a,
+                        b,
+                        flare_helios::nvml::P2P_CAPS_INDEX_NVLINK,
+                    );
+                    let rev = nvml.device_p2p_status(
+                        b,
+                        a,
+                        flare_helios::nvml::P2P_CAPS_INDEX_NVLINK,
+                    );
+                    if fwd == Some(Ok(flare_helios::nvml::P2P_STATUS_OK))
+                        && rev == Some(Ok(flare_helios::nvml::P2P_STATUS_OK))
+                    {
+                        nvlink_pairs.push((i, j));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(GpuTopology {
+        gpus: visible.into_iter().map(|(_, g)| g).collect(),
+        nvlink_pairs,
+    })
+}
+
+/// Derive the Hugging Face platform slug, compatible GPU count, and `<platform>-tp<K>` fallbacks
+/// through the pure serving policy engine (skipping incompatible display GPUs automatically).
+pub fn detect_hub_plan(
+    explicit_gpus: Option<&[i32]>,
+) -> Result<flare_helios::runtime_core::policy::HubHardwarePlan> {
+    let topology = visible_gpu_topology()?;
+    flare_helios::runtime_core::policy::plan_hub_hardware(&topology.gpus, explicit_gpus)
+        .map_err(Into::into)
 }
 
 pub fn detect_devices(indices: &[i32]) -> Result<&'static str> {

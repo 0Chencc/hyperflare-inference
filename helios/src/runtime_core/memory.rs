@@ -645,7 +645,7 @@ fn contract_declares_nvenc_video(contract: &crate::model::PreparedContract) -> b
     })
 }
 
-fn headroom(
+pub(super) fn headroom(
     config: &serde_json::Value,
     contract: Option<&crate::model::PreparedContract>,
 ) -> Result<u64> {
@@ -814,45 +814,34 @@ pub(super) fn execution_row_count(active: u64, width: u64) -> Result<u64> {
 
 pub(super) fn page_ceiling_for_draft(
     mode: KvCacheLimit,
+    integrated: bool,
     context: u64,
     active: u64,
     page_tokens: u64,
     draft_page_offset: u64,
 ) -> Result<Option<PageLimit>> {
-    if mode == KvCacheLimit::Memory {
-        return Ok(None);
+    match super::policy::resolve_kv_cache_limit(
+        mode,
+        false,
+        integrated,
+        context,
+        active,
+        page_tokens,
+        draft_page_offset,
+    )
+    .map_err(invalid)?
+    {
+        super::policy::ResolvedKvLimit::ZeroKvNoop
+        | super::policy::ResolvedKvLimit::Uncapped { .. } => Ok(None),
+        super::policy::ResolvedKvLimit::Capped {
+            minimum_pages,
+            maximum_pages,
+            ..
+        } => Ok(Some(PageLimit {
+            minimum: minimum_pages,
+            maximum: maximum_pages,
+        })),
     }
-    if context == 0 || page_tokens == 0 {
-        return Err(invalid(
-            "KV cache limit requires a positive context and page size",
-        ));
-    }
-    let minimum = draft_page_offset
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(active))
-        .ok_or_else(|| invalid("minimum KV storage overflows page capacity"))?;
-    let maximum = match mode {
-        // Reported KV capacity includes private draft pages.
-        KvCacheLimit::Tokens(tokens) => tokens.get() / page_tokens,
-        _ => {
-            let histories = if mode == KvCacheLimit::Concurrency {
-                active
-            } else {
-                1
-            };
-            context
-                .div_ceil(page_tokens)
-                .checked_mul(histories)
-                .and_then(|n| n.checked_add(draft_page_offset.checked_mul(active)?))
-                .ok_or_else(|| invalid("KV cache limit overflows page capacity"))?
-        }
-    };
-    if minimum > maximum {
-        return Err(invalid(format!(
-            "KV cache limit {mode} allows {maximum} pages, but concurrency {active} requires at least {minimum} pages of {page_tokens} tokens for history and draft storage"
-        )));
-    }
-    Ok(Some(PageLimit { minimum, maximum }))
 }
 
 /// Parameters for computing the Online L0 device-VRAM KV page floor before sizing `DEVICE_POOL`.
@@ -1418,6 +1407,8 @@ pub(super) struct HostKvPlanRequest {
     pub(super) page_width: u64,
     pub(super) virtual_pages: u64,
     pub(super) ceiling: Option<PageLimit>,
+    /// Optional guarded target floor for `KvCacheExtend::Auto` (`None` falls back to `max_pages`).
+    pub(super) auto_floor_pages: Option<u64>,
     pub(super) host_ram_available: u64,
     pub(super) local_ranks: usize,
     pub(super) host_pt_budget: HostPtBudget,
@@ -1443,6 +1434,7 @@ pub(super) fn converge_host_kv_plan(
         page_width,
         virtual_pages,
         ceiling,
+        auto_floor_pages,
         host_ram_available,
         local_ranks,
         host_pt_budget,
@@ -1509,17 +1501,23 @@ pub(super) fn converge_host_kv_plan(
                     "--kv-cache-extend ram requires discrete GPUs with host-backed CUDA VMM support",
                 ));
             }
-            if !host_vmm_supported || !has_spillable || initial_device_pages >= max_pages {
+            let effective_hi = if matches!(extend, KvCacheExtend::Auto) {
+                auto_floor_pages.map_or(max_pages, |floor| floor.min(max_pages))
+            } else {
+                max_pages
+            };
+            if !host_vmm_supported || !has_spillable || initial_device_pages >= effective_hi {
                 return Ok(unchanged);
             }
-            let budget_total = if matches!(extend, KvCacheExtend::Auto) {
+            let budget_total = if matches!(extend, KvCacheExtend::Auto) && auto_floor_pages.is_none()
+            {
                 host_ram_available / 2
             } else {
                 host_ram_available
             };
             let per_rank = budget_total / ranks;
             let mut lo = initial_device_pages;
-            let mut hi = max_pages;
+            let mut hi = effective_hi;
             let mut best: Option<(u64, u64, u64)> = None;
             while lo < hi {
                 let mid = lo + (hi - lo).div_ceil(2);
@@ -1717,6 +1715,7 @@ pub(super) fn minimum_kv_pages(
 
 pub(super) fn page_ceiling(
     mode: KvCacheLimit,
+    integrated: bool,
     context: u64,
     active: u64,
     contract: &crate::model::PreparedContract,
@@ -1734,7 +1733,14 @@ pub(super) fn page_ceiling(
         .map(|view| view.page_offset as u64)
         .max()
         .unwrap_or(0);
-    page_ceiling_for_draft(mode, context, active, contract.cache.page_tokens as u64, draft)
+    page_ceiling_for_draft(
+        mode,
+        integrated,
+        context,
+        active,
+        contract.cache.page_tokens as u64,
+        draft,
+    )
 }
 
 pub(super) fn aligned_plane_bytes(
@@ -1794,8 +1800,10 @@ impl MinCacheRequirement {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn min_cache_requirement(
     mode: KvCacheLimit,
+    integrated: bool,
     context: u64,
     active: u64,
     rows_per_request: u64,
@@ -1827,7 +1835,14 @@ pub(super) fn min_cache_requirement(
             kv_bytes: 0,
         });
     }
-    let ceiling = page_ceiling_for_draft(mode, context, active, logical_page_tokens, draft_page_offset)?;
+    let ceiling = page_ceiling_for_draft(
+        mode,
+        integrated,
+        context,
+        active,
+        logical_page_tokens,
+        draft_page_offset,
+    )?;
     let mut minimum_pages = minimum_kv_pages(active, physical_page_tokens, ceiling)?;
     let maximum_pages = kv_planes.iter().map(|plane| plane.maximum)
         .fold(ceiling.map_or(u64::MAX, |limit| limit.maximum), u64::min);
@@ -1868,6 +1883,7 @@ pub(super) fn min_cache_requirement(
 /// Host memory breakdown planned for a deployment's Engram embedding tables on one host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EngramHostPlan {
+    pub(super) storage: crate::engram::Storage,
     pub(super) resident_scales: bool,
     pub(super) resident_bytes: u64,
     pub(super) staging_bytes: u64,
@@ -1943,6 +1959,7 @@ impl EngramHostPlan {
 }
 
 /// Compute total host memory required by Engram embedding tables on one host under `options`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engram_host_memory(
     has_tables: bool,
@@ -1954,13 +1971,84 @@ pub(super) fn plan_engram_host_memory(
     integrated: bool,
     options: &LoadOptions,
 ) -> Result<EngramHostPlan> {
+    plan_engram_host_memory_with_budget(
+        has_tables,
+        has_scale_planes,
+        weight_bytes,
+        scale_bytes,
+        0,
+        staging_bytes,
+        prefetch_queue_bytes,
+        integrated,
+        None,
+        options,
+    )
+}
+
+/// Compute Engram host memory, using `auto_ram_budget` via the pure policy engine when
+/// `--embedding-table-storage` is `auto` (`None`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_engram_host_memory_with_budget(
+    has_tables: bool,
+    has_scale_planes: bool,
+    weight_bytes: u64,
+    scale_bytes: u64,
+    smallest_table_weight_bytes: u64,
+    staging_bytes: u64,
+    prefetch_queue_bytes: u64,
+    integrated: bool,
+    auto_ram_budget: Option<u64>,
+    options: &LoadOptions,
+) -> Result<EngramHostPlan> {
     if !has_tables {
         return Ok(EngramHostPlan::default());
     }
-    let storage = options.embedding_table_storage.unwrap_or_default();
+    let (storage, resident_scales, mut cache_bytes, prefetch_allowed) =
+        if let Some(budget) = auto_ram_budget.filter(|_| options.embedding_table_storage.is_none())
+        {
+            let resolved = super::policy::resolve_auto_embedding_plan(
+                super::policy::EmbeddingProfile {
+                    has_tables,
+                    has_scale_planes,
+                    has_prefetch_mailboxes: prefetch_queue_bytes > 0,
+                    weight_bytes,
+                    scale_bytes,
+                    smallest_table_weight_bytes,
+                    staging_and_queue_bytes: staging_bytes.saturating_add(prefetch_queue_bytes),
+                },
+                budget,
+                integrated,
+                None,
+                options.embedding_table_cache_bytes,
+                options.embedding_table_resident_scales,
+                options.no_embedding_table_prefetch,
+            );
+            (
+                resolved.storage,
+                resolved.resident_scales,
+                resolved.cache_bytes,
+                !options.no_embedding_table_prefetch,
+            )
+        } else {
+            let storage = options.embedding_table_storage.unwrap_or_default();
+            let resident_scales = has_scale_planes
+                && storage.uses_disk_cache()
+                && options.embedding_table_resident_scales.unwrap_or(!integrated);
+            let cache_bytes = if storage.uses_disk_cache() {
+                options
+                    .embedding_table_cache_bytes
+                    .unwrap_or(if integrated { 1 << 30 } else { 4 << 30 })
+            } else {
+                0
+            };
+            (
+                storage,
+                resident_scales,
+                cache_bytes,
+                !options.no_embedding_table_prefetch,
+            )
+        };
     let ram = storage == crate::engram::Storage::Ram;
-    let resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
-    let mut cache_bytes = options.embedding_cache_bytes(true, integrated);
     let promo_total = if resident_scales {
         weight_bytes
     } else {
@@ -1982,7 +2070,7 @@ pub(super) fn plan_engram_host_memory(
     if hybrid_all_fit {
         cache_bytes = 0;
     }
-    let prefetch_enabled = options.embedding_prefetch(cache_bytes);
+    let prefetch_enabled = cache_bytes != 0 && storage.uses_disk_cache() && prefetch_allowed;
     let prefetch_queue_bytes = if prefetch_enabled {
         prefetch_queue_bytes
     } else {
@@ -1996,6 +2084,7 @@ pub(super) fn plan_engram_host_memory(
             invalid("embedding tables, staging, and row cache exceed the memory budget")
         })?;
     Ok(EngramHostPlan {
+        storage,
         resident_scales,
         resident_bytes,
         staging_bytes,
@@ -2020,8 +2109,14 @@ pub(super) fn refine_hybrid_engram_plan(
     if engram_groups.is_empty() {
         return Ok((plan, 0, 0, Vec::new()));
     }
-    let storage = options.embedding_table_storage.unwrap_or_default();
-    let loader_cache_budget = options.embedding_cache_bytes(true, integrated);
+    let storage = plan.storage;
+    let loader_cache_budget = if storage == crate::engram::Storage::Ram {
+        0
+    } else if options.embedding_table_storage.is_none() {
+        plan.cache_bytes
+    } else {
+        options.embedding_cache_bytes(true, integrated)
+    };
     let planned = crate::engram::plan_groups_storage(
         engram_groups,
         engram_tokens,
@@ -2037,7 +2132,7 @@ pub(super) fn refine_hybrid_engram_plan(
             planned.group_plans,
         ));
     }
-    let prefetch_enabled = options.embedding_prefetch(planned.cache_bytes);
+    let prefetch_enabled = planned.cache_bytes != 0 && !options.no_embedding_table_prefetch;
     let mut prefetch_queue_bytes = 0u64;
     if prefetch_enabled {
         for ((index, ranks), table_plans) in engram_groups.iter().zip(&planned.group_plans) {
@@ -2435,7 +2530,7 @@ fn preferred_kv_reserve(
         .collect()
 }
 
-fn bytes(core: &Core, capacity: i32, units: u64) -> Result<u64> {
+pub(super) fn bytes(core: &Core, capacity: i32, units: u64) -> Result<u64> {
     core
         .allocations
         .iter()
@@ -2670,193 +2765,6 @@ pub(super) fn capacities(
     Ok((execution + cached, low, cached))
 }
 
-/// Cache geometry and non-cache headroom derived from the selected cores and serving options
-/// for offline memory planning (`--plan-memory`).
-pub(super) struct CacheSizingSummary {
-    /// Core serving reserve plus [`HEADROOM_BYTES`], subtracted from each rank's free memory.
-    pub reserve: u64,
-    /// Tokens per physical page on each rank.
-    pub page_tokens: u64,
-    pub contract: crate::model::PreparedContract,
-    /// Continuation rows one active request needs across the selected graphs.
-    pub width: u64,
-    /// Ordinary host memory for serialized prepared inputs; zero without image inputs.
-    pub input_window: u64,
-    /// Device bytes each rank sets aside for host prefix cache transfer streams, intake, and GPU
-    /// codec workspace.
-    pub offload_bytes: u64,
-    /// Host bytes the prefix cache occupies: retention memory, intake slots, input index, and
-    /// codec scratch (excluding `input_window`).
-    pub offload_host: u64,
-}
-
-pub(super) fn cache_sizing(
-    cores: &[Core],
-    server_config: &serde_json::Value,
-    options: &LoadOptions,
-    active: usize,
-) -> Result<CacheSizingSummary> {
-    let mut contract: crate::model::PreparedContract =
-        serde_json::from_value(server_config["model_contract"].clone())
-            .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
-    let reserve = headroom(server_config, Some(&contract))?;
-    let has_kv_planes = cores.iter().any(|core| {
-        core.allocations
-            .iter()
-            .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
-    });
-    let raw_page_tokens = server_config["page_tokens"].as_u64().unwrap_or(0);
-    let zero_kv = !has_kv_planes && raw_page_tokens == 0 && contract.cache.page_tokens == 0;
-    if zero_kv {
-        if options.prefix_cache.enabled()
-            || options.prefix_cache.compression != crate::offload::KvCompression::Off
-        {
-            return Err(invalid(
-                "prefix cache offload is not supported for models without a KV cache",
-            ));
-        }
-        if options.kv_cache_limit != KvCacheLimit::Memory {
-            return Err(invalid(
-                "KV cache limits are not supported for models without a KV cache",
-            ));
-        }
-    }
-    let page_tokens = if zero_kv {
-        0
-    } else {
-        NonZeroU64::new(raw_page_tokens)
-            .ok_or_else(|| invalid("model requires physical page geometry"))?
-            .get()
-    };
-    let execution = cores
-        .first()
-        .and_then(|core| core.execution.as_ref())
-        .ok_or_else(|| invalid("model core has no serving contract"))?;
-    contract
-        .graphs
-        .retain(|g| execution.graphs.iter().any(|graph| graph.name == g.graph));
-    let width = execution
-        .graphs
-        .iter()
-        .map(|graph| {
-            contract
-                .graph(&graph.name)
-                .map(|g| g.state_rows_per_request as u64)
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .max()
-        .unwrap_or(1);
-    let input_window = crate::offload::input_staging_bytes(&contract, |name| {
-        execution
-            .buffers
-            .iter()
-            .find(|buffer| buffer.name == name)
-            .map(|buffer| buffer.nbytes)
-    })?;
-    let context = server_config["max_sequence_tokens"]
-        .as_u64()
-        .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
-    let (max_seq_pages, minimum_pages) = if zero_kv {
-        (None, 0)
-    } else {
-        let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
-        let max_seq_pages = NonZeroU64::new(context)
-            .map(|c| max_sequence_pages(c, contract.cache.page_tokens))
-            .transpose()?;
-        (
-            max_seq_pages,
-            minimum_kv_pages(active as u64, page_tokens, ceiling)?,
-        )
-    };
-    let cfg = &options.prefix_cache;
-    cfg.validate_compression()
-        .map_err(|error| invalid(error.to_string()))?;
-    let mut geometry = if cfg.enabled() {
-        let codec_layout = if cfg.compression != crate::offload::KvCompression::Off {
-            Some(contract.cache.codec_layout.as_ref().ok_or_else(|| {
-                invalid(
-                    "checkpoint compression requested, but the core was exported without a codec layout",
-                )
-            })?)
-        } else {
-            None
-        };
-        let execution_rows = execution_row_count(active as u64, width)?;
-        cores
-            .iter()
-            .map(|core| {
-                cache_geometry(
-                    core,
-                    contract.cache.page_tokens as u64,
-                    execution_rows,
-                    1,
-                    codec_layout,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    for g in &mut geometry {
-        g.placement = cfg.compression;
-    }
-    let source_window = source_window_bytes(&contract, input_window, context)?;
-    let prefix_plan = plan_prefix_cache_overhead(
-        cfg,
-        &geometry,
-        cores.len(),
-        active,
-        input_window,
-        source_window,
-        None,
-        false,
-        max_seq_pages,
-        minimum_pages,
-        |future| Ok(flare_selene::offload::host_pool_budget(future)?),
-    )?;
-    Ok(CacheSizingSummary {
-        reserve,
-        page_tokens,
-        contract,
-        width,
-        input_window,
-        offload_bytes: prefix_plan.device_bytes,
-        offload_host: prefix_plan.offload_host,
-    })
-}
-
-/// What bounded the agreed page count: the KV cache limit, the prepared virtual extent, or memory.
-pub(super) fn limiting_factor(
-    cores: &[Core],
-    ceiling: Option<PageLimit>,
-    pages: u64,
-    mode: KvCacheLimit,
-) -> String {
-    let virtual_pages = cores
-        .iter()
-        .flat_map(|p| &p.allocations)
-        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
-        .map(|s| s.maximum)
-        .min()
-        .unwrap_or(0);
-    if ceiling.is_some_and(|limit| pages == limit.maximum) {
-        mode.to_string()
-    } else if pages == virtual_pages {
-        "prepared extent".into()
-    } else {
-        "memory".into()
-    }
-}
-
-/// Physical bytes one rank's cache takes: its execution rows plus `pages` KV pages, each plane
-/// rounded to its allocation granularity. Snapshot rows alias page backing and add nothing.
-pub(super) fn rank_cache_bytes(core: &Core, execution: u64, pages: u64) -> Result<u64> {
-    row_backing_bytes(core, execution)?
-        .checked_add(bytes(core, 1, pages)?)
-        .ok_or_else(|| invalid("cache footprint overflow"))
-}
-
 impl NativeModel {
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
@@ -2962,7 +2870,7 @@ impl NativeModel {
                     "prefix cache offload is not supported for models without a KV cache",
                 ));
             }
-            if options.kv_cache_limit != KvCacheLimit::Memory {
+            if options.kv_cache_limit != KvCacheLimit::Auto {
                 return Err(invalid(
                     "KV cache limits are not supported for models without a KV cache",
                 ));
@@ -3087,6 +2995,7 @@ impl NativeModel {
         } else {
                 let ceiling = match page_ceiling(
                     options.kv_cache_limit,
+                    integrated > 0,
                     context,
                     active as u64,
                     &contract,
@@ -3095,8 +3004,14 @@ impl NativeModel {
                     Err(_)
                         if can_decline_locally
                             && matches!(options.kv_cache_limit, KvCacheLimit::Tokens(_))
-                            && page_ceiling(options.kv_cache_limit, context, 1, &contract)
-                                .is_ok() =>
+                            && page_ceiling(
+                                options.kv_cache_limit,
+                                integrated > 0,
+                                context,
+                                1,
+                                &contract,
+                            )
+                            .is_ok() =>
                     {
                         return Ok(CacheSizing::CandidateFits(false));
                     }
@@ -3439,6 +3354,51 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let auto_floor_pages = if zero_kv {
+            0
+        } else {
+            super::policy::discrete_auto_kv_floor_pages(
+                context,
+                page_width,
+                draft_page_offset,
+                active as u64,
+                ceiling.map(|c| c.maximum),
+                extent,
+            )
+        };
+        // Estimate whether discrete VRAM KV (after mandatory device pool minima) already meets the
+        // guarded `KvCacheExtend::Auto` floor, so VRAM-sufficient runs never shrink `HOST_POOL`
+        // or `DEVICE_POOL`.
+        let auto_vram_estimate = if !zero_kv
+            && options.kv_cache_extend == KvCacheExtend::Auto
+            && host_vmm_supported
+            && has_spillable_kv_plane(cores)
+        {
+            let vram_after_min_pools: Vec<u64> = available
+                .iter()
+                .enumerate()
+                .map(|(idx, &avail)| {
+                    avail.saturating_sub(min_pool_reserve.get(idx).copied().unwrap_or(0))
+                })
+                .collect();
+            capacities(
+                cores,
+                &vram_after_min_pools,
+                active as u64,
+                width,
+                page_tokens,
+                ceiling,
+                |_, _| Some(0),
+            )
+            .map(|(_, pages, _)| pages)
+            .unwrap_or(0)
+        } else {
+            auto_floor_pages
+        };
+        let auto_kv_spill_needed = options.kv_cache_extend == KvCacheExtend::Auto
+            && host_vmm_supported
+            && has_spillable_kv_plane(cores)
+            && auto_vram_estimate < auto_floor_pages;
         let mut async_transfer_host_total = 0u64;
         let async_transfer_host_caps = if has_async_transfers {
             let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
@@ -3481,9 +3441,9 @@ impl NativeModel {
                 }
                 available
             };
-            // When `--pool-ram` is unset and online KV extension is active on host-VMM-capable
-            // discrete GPUs, coordinate host RAM instead of letting `HOST_POOL` claim 100% of
-            // free host RAM before `converge_host_kv_plan` runs.
+            // Discrete host-RAM waterfall: guarded `Auto` only reserves the exact missing KV floor
+            // when VRAM fell short (zero cost when VRAM meets the floor, preserving 100% of
+            // `HOST_POOL`); explicit `Ram` or `Tokens` reserves per operator request.
             if discrete_ranks > 0
                 && options.pool_ram_limit.is_none()
                 && host_vmm_supported
@@ -3492,7 +3452,24 @@ impl NativeModel {
             {
                 let kv_share = match options.kv_cache_extend {
                     KvCacheExtend::Off => unreachable!("guarded by kv_cache_extend != Off"),
-                    KvCacheExtend::Auto | KvCacheExtend::Ram => discrete_avail / 2,
+                    KvCacheExtend::Auto => {
+                        if !auto_kv_spill_needed {
+                            0
+                        } else {
+                            let mut per_rank_need = 0u64;
+                            for core in cores.iter() {
+                                per_rank_need = per_rank_need.max(host_tier_kv_bytes(
+                                    core,
+                                    auto_vram_estimate,
+                                    auto_floor_pages,
+                                )?);
+                            }
+                            per_rank_need
+                                .saturating_mul(discrete_ranks as u64)
+                                .min(discrete_avail)
+                        }
+                    }
+                    KvCacheExtend::Ram => discrete_avail / 2,
                     KvCacheExtend::Tokens(target_tokens) => {
                         let max_pages =
                             ceiling.map_or(extent, |limit| limit.maximum.min(extent));
@@ -3577,7 +3554,11 @@ impl NativeModel {
         } else {
             0
         };
-        let l0_eligible = host_vmm_supported && has_spillable_kv_plane(cores) && host_ram_avail > 0 && host_ram_before_async > 0;
+        let l0_eligible = host_vmm_supported
+            && has_spillable_kv_plane(cores)
+            && host_ram_avail > 0
+            && host_ram_before_async > 0
+            && (options.kv_cache_extend != KvCacheExtend::Auto || auto_kv_spill_needed);
         let l0_reserve_pages = if zero_kv {
             0
         } else {
@@ -3884,6 +3865,7 @@ impl NativeModel {
                     page_width,
                     virtual_pages: extent,
                     ceiling,
+                    auto_floor_pages: Some(auto_floor_pages),
                     host_ram_available: host_ram_avail,
                     local_ranks: self.ranks.len(),
                     host_pt_budget,
@@ -3954,7 +3936,10 @@ impl NativeModel {
             }
         }
         match options.kv_cache_limit {
-            KvCacheLimit::Memory => {}
+            KvCacheLimit::Auto if integrated > 0 => {
+                summary.push_str(&format!(" · KV auto-capped at {active} contexts"));
+            }
+            KvCacheLimit::Auto | KvCacheLimit::Memory => {}
             KvCacheLimit::Tokens(tokens) => {
                 summary.push_str(&format!(" · KV target {tokens} tokens"))
             }
@@ -3963,7 +3948,10 @@ impl NativeModel {
                 summary.push_str(&format!(" · KV capped at {active} contexts"));
             }
         }
-        if !zero_kv && options.kv_cache_extend != KvCacheExtend::Off {
+        if !zero_kv
+            && options.kv_cache_extend != KvCacheExtend::Off
+            && (options.kv_cache_extend != KvCacheExtend::Auto || local_device_pages < pages)
+        {
             summary.push_str(&format!(" · KV extend {}", options.kv_cache_extend));
         }
         if rows > local_rows || pages > local_pages || rows < execution {
@@ -4818,18 +4806,18 @@ mod tests {
                 region.kind = kind;
             }
             assert_eq!(
-                page_ceiling(KvCacheLimit::Memory, 1025, 3, &contract).unwrap(),
+                page_ceiling(KvCacheLimit::Memory, false, 1025, 3, &contract).unwrap(),
                 None
             );
             assert_eq!(
-                page_ceiling(KvCacheLimit::Context, 1025, 3, &contract).unwrap(),
+                page_ceiling(KvCacheLimit::Context, false, 1025, 3, &contract).unwrap(),
                 Some(PageLimit {
                     minimum: 9,
                     maximum: 15
                 })
             );
             assert_eq!(
-                page_ceiling(KvCacheLimit::Concurrency, 1025, 3, &contract).unwrap(),
+                page_ceiling(KvCacheLimit::Concurrency, false, 1025, 3, &contract).unwrap(),
                 Some(PageLimit {
                     minimum: 9,
                     maximum: 33
@@ -4838,9 +4826,9 @@ mod tests {
         }
         let mut overflow = contract.clone();
         overflow.cache.page_tokens = 1;
-        assert!(page_ceiling(KvCacheLimit::Concurrency, u64::MAX, 64, &overflow).is_err());
-        assert!(page_ceiling(KvCacheLimit::Context, 0, 3, &contract).is_err());
-        assert!(page_ceiling(KvCacheLimit::Context, 1, 64, &contract).is_err());
+        assert!(page_ceiling(KvCacheLimit::Concurrency, false, u64::MAX, 64, &overflow).is_err());
+        assert!(page_ceiling(KvCacheLimit::Context, false, 0, 3, &contract).is_err());
+        assert!(page_ceiling(KvCacheLimit::Context, false, 1, 64, &contract).is_err());
     }
 
     fn core(row_bytes: u64, page_bytes: u64, maximum_pages: u64) -> Core {
@@ -4885,7 +4873,7 @@ mod tests {
 
     #[test]
     fn numeric_kv_counts_whole_logical_pages_across_requests_and_draft_storage() {
-        let limit = |tokens: &str| page_ceiling_for_draft(tokens.parse().unwrap(), 4096, 3, 64, 2);
+        let limit = |tokens: &str| page_ceiling_for_draft(tokens.parse().unwrap(), false, 4096, 3, 64, 2);
         assert_eq!(
             limit("262145").unwrap(),
             Some(PageLimit {
@@ -6521,7 +6509,8 @@ Threads:\t48
                     page_width: page_w,
                     virtual_pages: 1024,
                     ceiling,
-                    host_ram_available: ram,
+                    auto_floor_pages: None,
+                host_ram_available: ram,
                     local_ranks: ranks,
                     host_pt_budget: HostPtBudget::uniform(readers),
                     host_vmm_supported: vmm,
@@ -6573,6 +6562,7 @@ Threads:\t48
         // --kv-cache-extend 65536 agree on 512 logical pages (128 device + 384 host).
         let sp_ceiling = page_ceiling_for_draft(
             KvCacheLimit::Tokens(NonZeroU64::new(65_536).unwrap()),
+            false,
             131_072,
             1,
             128,
@@ -6664,6 +6654,7 @@ Threads:\t48
     fn zero_kv_state_rows_only_sizing_skips_kv_floor_and_returns_zero_pages() {
         let req = min_cache_requirement(
             KvCacheLimit::Memory,
+            false,
             512,
             4,
             1,
@@ -6831,6 +6822,7 @@ Threads:\t48
                 page_width: page_tokens,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: host_ram,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -6920,6 +6912,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -6960,6 +6953,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -6993,6 +6987,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7017,6 +7012,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7045,6 +7041,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7059,6 +7056,7 @@ Threads:\t48
             std::slice::from_ref(&all_pinned),
             &[budget],
             HostKvPlanRequest {
+                auto_floor_pages: None,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
                 initial_device_pages: 256,
                 initial_rows: 64,
@@ -7094,6 +7092,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7117,6 +7116,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7150,6 +7150,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 20,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7212,6 +7213,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 64 << 30,
                 local_ranks: 2,
                 host_pt_budget: HostPtBudget::uniform(4),
@@ -7259,6 +7261,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 64 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(300),
@@ -7300,6 +7303,7 @@ Threads:\t48
             &exact_core,
             &[exact_budget],
             HostKvPlanRequest {
+                auto_floor_pages: None,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(10_100).unwrap()),
                 initial_device_pages: e_dev,
                 initial_rows: e_rows,
@@ -7346,6 +7350,7 @@ Threads:\t48
             &extreme_core,
             &[extreme_budget],
             HostKvPlanRequest {
+                auto_floor_pages: None,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(40_128).unwrap()),
                 initial_device_pages: x_dev,
                 initial_rows: x_rows,
@@ -7372,6 +7377,7 @@ Threads:\t48
             &extreme_core,
             &[extreme_budget],
             HostKvPlanRequest {
+                auto_floor_pages: None,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(40_001).unwrap()),
                 initial_device_pages: x_dev,
                 initial_rows: x_rows,
@@ -7402,6 +7408,7 @@ Threads:\t48
             &asym_extreme,
             &asym_budgets,
             HostKvPlanRequest {
+                auto_floor_pages: None,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(40_128).unwrap()),
                 initial_device_pages: x_dev,
                 initial_rows: x_rows,
@@ -7564,6 +7571,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 64u64 << 30,
                 local_ranks: 1,
                 host_pt_budget: pt_budget.clone(),
@@ -7608,6 +7616,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 64u64 << 30,
                 local_ranks: 1,
                 host_pt_budget: pt_budget.clone(),
@@ -7859,6 +7868,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7909,6 +7919,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
+                auto_floor_pages: None,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),

@@ -513,18 +513,6 @@ impl NativeModel {
     }
 }
 
-pub(super) struct Staged {
-    pub cores: Vec<Core>,
-    pub cluster: Option<ClusterRank>,
-    pub server_config: serde_json::Value,
-    pub active: usize,
-    pub engram: Vec<(crate::engram::Index, Vec<usize>)>,
-    pub engram_tokens: Vec<usize>,
-    pub has_scale_planes: bool,
-    pub staging_bytes: u64,
-    pub options: LoadOptions,
-}
-
 impl LoadCatalog {
     fn open(
         authorized: AuthorizedCore,
@@ -900,30 +888,6 @@ impl LoadCatalog {
     }
 }
 
-impl Staged {
-    /// Resolve `authorized` for `devices` under `options`, reporting the "Prepare model" phase.
-    pub(super) fn prepare(
-        authorized: AuthorizedCore,
-        devices: &[i32],
-        options: &LoadOptions,
-        progress: &StartupProgress,
-    ) -> Result<Self> {
-        let (mut catalog, phase) = LoadCatalog::open(authorized, devices, options, progress)?;
-        let staged = catalog.stage(devices, phase)?;
-        Ok(Self {
-            cores: catalog.cores,
-            cluster: catalog.cluster,
-            server_config: catalog.config,
-            active: catalog.prepared_active,
-            engram: staged.engram,
-            engram_tokens: staged.engram_tokens,
-            has_scale_planes: staged.has_scale_planes,
-            staging_bytes: staged.staging_bytes,
-            options: catalog.options,
-        })
-    }
-}
-
 impl NativeModel {
     /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
     ///
@@ -1175,7 +1139,6 @@ impl NativeModel {
         let prepared_active = *prepared_active;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
-        let embedding_table_storage = options.embedding_table_storage.unwrap_or_default();
         let mut va_guard = Some(super::va_guard::acquire(cores));
         // Distribution and verification can fill shared DRAM before CUDA creates its context.
         Files::release_page_cache(files);
@@ -1331,14 +1294,129 @@ impl NativeModel {
                         .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
                 })?;
             let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
-            let base_engram_plan = super::memory::plan_engram_host_memory(
+            let initial = match before_contexts {
+                Some(initial) => initial,
+                None => model
+                    .ranks
+                    .iter()
+                    .map(|rank| rank.memory_snapshot())
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            let smallest_table_weight_bytes = engram
+                .iter()
+                .flat_map(|(index, _)| &index.tables)
+                .filter_map(|table| table.planes.weights.resident_bytes().ok().map(|b| b as u64))
+                .min()
+                .unwrap_or(0);
+            let auto_engram_budget = if has_engram && options.embedding_table_storage.is_none() {
+                if any_integrated {
+                    let shared_fixed = cores
+                        .iter()
+                        .zip(&model.ranks)
+                        .filter(|(_, r)| r.integrated)
+                        .try_fold(0u64, |acc, (core, _)| {
+                            Ok::<u64, crate::Error>(
+                                acc.saturating_add(super::memory::fixed_bytes(core, true)?)
+                                    .saturating_add(super::memory::min_device_pool_bytes(core)?),
+                            )
+                        })?;
+                    let min_free = initial
+                        .iter()
+                        .zip(&model.ranks)
+                        .filter(|(_, r)| r.integrated)
+                        .map(|(m, _)| m.free)
+                        .min()
+                        .unwrap_or(0);
+                    let min_total = initial
+                        .iter()
+                        .zip(&model.ranks)
+                        .filter(|(_, r)| r.integrated)
+                        .map(|(m, _)| m.total)
+                        .min()
+                        .unwrap_or(0);
+                    let default_headroom =
+                        super::memory::headroom(&model.server_config, Some(&prepared))?;
+                    let budget_after_fixed = super::memory::limited_budget(
+                        super::memory::MemorySnapshot {
+                            free: min_free,
+                            total: min_total,
+                        },
+                        shared_fixed,
+                        options.memory_limit,
+                        default_headroom,
+                        true,
+                        0,
+                    )
+                    .unwrap_or(0);
+                    let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
+                    let context_tokens = model.server_config["max_sequence_tokens"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    let kv_concurrency_bytes = if context_tokens > 0
+                        && prepared.cache.page_tokens > 0
+                    {
+                        let ceiling = super::memory::page_ceiling(
+                            options.kv_cache_limit,
+                            true,
+                            context_tokens,
+                            active_slots,
+                            &prepared,
+                        )
+                        .ok()
+                        .flatten();
+                        let target_pages = ceiling.map_or(0, |c| c.maximum);
+                        cores
+                            .iter()
+                            .zip(&model.ranks)
+                            .filter(|(_, r)| r.integrated)
+                            .try_fold(0u64, |acc, (core, _)| {
+                                let extent = core
+                                    .allocations
+                                    .iter()
+                                    .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+                                    .map(|s| s.maximum)
+                                    .min()
+                                    .unwrap_or(0);
+                                let pages = target_pages.min(extent);
+                                let b = if pages > 0 {
+                                    super::memory::bytes(core, 1, pages)?
+                                } else {
+                                    0
+                                };
+                                Ok::<u64, crate::Error>(acc.saturating_add(b))
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    Some(budget_after_fixed.saturating_sub(kv_concurrency_bytes))
+                } else {
+                    let host = super::memory::host_ram_bytes().unwrap_or_default();
+                    let fixed_mapped_host: u64 = cores
+                        .iter()
+                        .flat_map(|c| &c.allocations)
+                        .filter(|a| a.sizing.is_none() && matches!(a.memory, Memory::MappedHost))
+                        .fold(0u64, |acc, a| acc.saturating_add(a.nbytes as u64));
+                    let reserve = flare_selene::offload::host_reserve_bytes(host.total);
+                    Some(
+                        host.free
+                            .saturating_sub(fixed_mapped_host)
+                            .saturating_sub(reserve),
+                    )
+                }
+            } else {
+                None
+            };
+            let base_engram_plan = super::memory::plan_engram_host_memory_with_budget(
                 has_engram,
                 has_scale_planes,
                 engram_weight_bytes,
                 engram_scale_bytes,
+                smallest_table_weight_bytes,
                 staging_bytes,
                 engram_prefetch_queue_bytes,
                 any_integrated,
+                auto_engram_budget,
                 options,
             )?;
             let (engram_plan, hybrid_resident_tables, hybrid_total_tables, engram_group_plans) =
@@ -1349,6 +1427,7 @@ impl NativeModel {
                     any_integrated,
                     options,
                 )?;
+            let embedding_table_storage = engram_plan.storage;
             let embedding_table_resident_scales = engram_plan.resident_scales;
             let embedding_table_cache_bytes = engram_plan.cache_bytes;
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
@@ -1522,14 +1601,6 @@ impl NativeModel {
                 })
             };
             let mut engram_loader = EngramBgGuard::none();
-            let initial = match before_contexts {
-                Some(initial) => initial,
-                None => model
-                    .ranks
-                    .iter()
-                    .map(|rank| rank.memory_snapshot())
-                    .collect::<Result<Vec<_>>>()?,
-            };
             model.check_memory_limit(cores, &prepared, options, &initial, embedding_host_bytes)?;
             model.parallel(cores, files, |rank, core, path| {
                 rank.preflight_green_partition(path, core, reserve_codec_partition)

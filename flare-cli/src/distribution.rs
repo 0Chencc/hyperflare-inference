@@ -232,13 +232,18 @@ fn negotiate_cluster_deployment(
     Ok((reopened, Some(chosen)))
 }
 
+fn effective_initial_shape(args: &Run, core: &AuthorizedCore) -> crate::cluster::Shape {
+    let explicit = args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
+    if !explicit && runtime_core::core_requires_closed_ring_proxy(core) {
+        crate::cluster::Shape::Ring
+    } else {
+        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+    }
+}
+
 fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Result<(), Failure> {
     if !args.stage_only {
-        let shape = crate::cluster::Shape::from_flags(
-            args.roce_ring,
-            args.roce_chain,
-            args.roce_proxy,
-        );
+        let shape = effective_initial_shape(args, core);
         shape
             .validate_serving_world(world)
             .map_err(|e| e.to_string())?;
@@ -250,6 +255,8 @@ fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Res
 }
 
 /// Join serving ranks using a complete source or independently staged local cores.
+/// Returns the negotiated core, cluster membership, and effective RoCE shape (explicit or inferred
+/// from rendezvous RDMA endpoints).
 pub fn root(
     core: AuthorizedCore,
     publisher: &Publisher,
@@ -257,7 +264,7 @@ pub fn root(
     args: &Run,
     progress: &StartupProgress,
     local_capability: runtime_core::RankCapability,
-) -> Result<(AuthorizedCore, Membership), Failure> {
+) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -269,7 +276,7 @@ pub fn root(
         .as_deref()
         .ok_or("multi-host serving requires --rendezvous HOST:PORT")?;
     let listener = TcpListener::bind(address)?;
-    root_on(
+    root_on_with_shape(
         core,
         publisher,
         primary,
@@ -281,6 +288,7 @@ pub fn root(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn root_on(
     core: AuthorizedCore,
@@ -292,6 +300,30 @@ fn root_on(
     network: (TcpListener, Endpoint),
     local_capability: runtime_core::RankCapability,
 ) -> Result<(AuthorizedCore, Membership), Failure> {
+    let (core, membership, _) = root_on_with_shape(
+        core,
+        publisher,
+        primary,
+        args,
+        progress,
+        listener,
+        network,
+        local_capability,
+    )?;
+    Ok((core, membership))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn root_on_with_shape(
+    core: AuthorizedCore,
+    publisher: &Publisher,
+    primary: &Path,
+    args: &Run,
+    progress: &StartupProgress,
+    listener: TcpListener,
+    network: (TcpListener, Endpoint),
+    local_capability: runtime_core::RankCapability,
+) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -408,16 +440,45 @@ fn root_on(
         let source = Source::start(files, specifications.clone(), streams)?;
         (Some(source), specifications)
     };
+    let explicit_shape =
+        args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
+    let resolved_shape = if explicit_shape || args.stage_only {
+        effective_initial_shape(args, &core)
+    } else {
+        let links = crate::cluster::Links::from_switch_only(args.serving.roce_switch_only);
+        let decoded: Result<Vec<_>, _> = endpoints
+            .iter()
+            .map(|e| flare_helios::execution::roce_fabric::decode(&e.record))
+            .collect();
+        match decoded {
+            Ok(all_eps) if all_eps.iter().all(|eps| !eps.is_empty()) => {
+                flare_helios::execution::roce_fabric::infer_shape(
+                    &all_eps,
+                    links,
+                    runtime_core::core_requires_closed_ring_proxy(&core),
+                    None,
+                )
+                .unwrap_or_else(|_| effective_initial_shape(args, &core))
+            }
+            _ => effective_initial_shape(args, &core),
+        }
+    };
+    let (plan_ring, plan_chain, plan_hairpin) = match resolved_shape {
+        crate::cluster::Shape::Mesh => (false, false, false),
+        crate::cluster::Shape::Ring => (true, false, false),
+        crate::cluster::Shape::Chain => (false, true, false),
+        crate::cluster::Shape::HairpinRing => (true, false, true),
+        crate::cluster::Shape::HairpinChain => (false, true, true),
+    };
     let topology = Topology::plan_shape(
         &endpoints
             .iter()
             .map(|e| e.record.clone())
             .collect::<Vec<_>>(),
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
-        args.roce_ring,
-        args.roce_chain,
-        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
-            .is_hairpin(),
+        plan_ring,
+        plan_chain,
+        plan_hairpin,
         args.serving.roce_switch_only,
     )?;
     let relay = source
@@ -517,6 +578,7 @@ fn root_on(
                 .map(membership)
                 .collect::<Result<_, _>>()?,
         ),
+        resolved_shape,
     ))
 }
 fn expect(socket: &mut TcpStream, expected: &str) -> Result<(), Failure> {

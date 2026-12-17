@@ -3527,7 +3527,7 @@ mod runtime_settings_tests {
         assert_eq!(desired.gpu, 0);
         desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
-        assert_eq!(desired.kv_cache_limit, "context");
+        assert_eq!(desired.kv_cache_limit, "auto");
         desired.kv_cache_limit = "memory".into();
         desired.host="0.0.0.0".into();desired.port=9001;desired.memory_limit="0.8".into();
         let operation=app.submit(Command::SetRuntimeSettings(desired.clone())).unwrap();
